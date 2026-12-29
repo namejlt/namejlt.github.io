@@ -2,4 +2,4 @@
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;
 &lt;p&gt;大模型微调有全量微调（Full Fine-tuning）、LoRA、QLoRA等方案，它们各自的原理、资源需求和适用场景是什么？如何根据模型大小、数据量、GPU资源选择最优方案？&lt;/p&gt;</description></item><item><title>AI 应用开发-014 模型微调技术</title><link>https://namejlt.github.io/posts/tech/ai/app-dev/014-fine-tuning/</link><pubDate>Thu, 05 Jun 2025 09:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/ai/app-dev/014-fine-tuning/</guid><description>
 &lt;h2 id="概述"&gt;概述&lt;/h2&gt;
-&lt;p&gt;模型微调（Fine-tuning）是在预训练模型基础上，使用特定领域数据进一步训练，使模型适配特定任务或风格的技术。与RAG的&amp;quot;外挂知识&amp;quot;不同，微调将知识&amp;quot;内化&amp;quot;到模型参数中，适合需要特定输出格式、风格或领域深度的场景。&lt;/p&gt;</description></item></channel></rss>
+&lt;p&gt;模型微调（Fine-tuning）是在预训练模型基础上，用目标任务数据继续训练。它擅长塑造输出格式、分类边界、工具调用习惯或风格，也可注入少量稳定事实；但不能把微调当作可靠数据库。事实会过时，训练数据中的错误会被模仿，模型仍可能在未见问题上编造答案。&lt;/p&gt;</description></item></channel></rss>

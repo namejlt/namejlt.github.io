@@ -2,9 +2,7 @@
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;
 &lt;p&gt;在分布式系统中，如何设计一个全局唯一、趋势递增、高性能的ID生成方案？各种方案的优劣和适用场景是什么？如何用Go语言实现一个类Snowflake的分布式ID生成器？&lt;/p&gt;</description></item><item><title>分布式配置中心如何设计与实现</title><link>https://namejlt.github.io/posts/reading/note/quesiton/distributed-config-center/</link><pubDate>Sun, 10 May 2026 19:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/reading/note/quesiton/distributed-config-center/</guid><description>
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;
-&lt;p&gt;微服务架构中，配置分散在各个服务中，如何集中管理、动态更新、版本回滚？基于etcd的配置中心如何实现长轮询推送和配置变更监听？&lt;/p&gt;
-&lt;h2 id="回答"&gt;回答&lt;/h2&gt;
-&lt;p&gt;配置中心是微服务的基础设施之一，解决了配置集中管理、动态更新和环境隔离等问题。一个生产级配置中心需要支持实时推送、版本管理、灰度发布和权限控制。&lt;/p&gt;</description></item><item><title>分布式日志系统如何设计</title><link>https://namejlt.github.io/posts/reading/note/quesiton/distributed-logging-system/</link><pubDate>Sun, 10 May 2026 19:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/reading/note/quesiton/distributed-logging-system/</guid><description>
+&lt;p&gt;微服务架构中，配置分散在各个服务中，如何集中管理、动态更新、版本回滚？基于 etcd 的配置中心如何实现配置变更监听与可靠推送？（etcd 客户端使用 gRPC 流式 Watch，不是 HTTP 长轮询；Nacos 等产品会按版本采用长轮询或推送通道，不能混为一谈。）&lt;/p&gt;</description></item><item><title>分布式日志系统如何设计</title><link>https://namejlt.github.io/posts/reading/note/quesiton/distributed-logging-system/</link><pubDate>Sun, 10 May 2026 19:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/reading/note/quesiton/distributed-logging-system/</guid><description>
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;
 &lt;p&gt;微服务架构中，日志分散在各个服务实例中，如何实现统一的日志采集、存储和查询？ELK/EFK架构的原理是什么？如何设计一个高性能的异步日志库？&lt;/p&gt;</description></item><item><title>分布式锁如何设计与实现</title><link>https://namejlt.github.io/posts/reading/note/quesiton/distributed-lock-design/</link><pubDate>Sun, 10 May 2026 19:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/reading/note/quesiton/distributed-lock-design/</guid><description>
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;

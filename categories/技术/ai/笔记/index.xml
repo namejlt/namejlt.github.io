@@ -1,29 +1,6 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>技术/AI/笔记 on LX 知识库</title><link>https://namejlt.github.io/categories/%E6%8A%80%E6%9C%AF/ai/%E7%AC%94%E8%AE%B0/</link><description>Recent content in 技术/AI/笔记 on LX 知识库</description><generator>Hugo -- gohugo.io</generator><language>zh-CN</language><lastBuildDate>Thu, 26 Jun 2025 17:50:00 +0800</lastBuildDate><atom:link href="https://namejlt.github.io/categories/%E6%8A%80%E6%9C%AF/ai/%E7%AC%94%E8%AE%B0/index.xml" rel="self" type="application/rss+xml"/><item><title>AI 笔记-大模型常见名词以及关系</title><link>https://namejlt.github.io/posts/tech/ai/note/ai-word/</link><pubDate>Thu, 26 Jun 2025 17:50:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/ai/note/ai-word/</guid><description>
 &lt;h2 id="名词解释"&gt;名词解释&lt;/h2&gt;
-&lt;p&gt;我们可以将这些名词想象成一个金字塔结构，从顶层的应用概念到底层的核心技术，逐一解析。&lt;/p&gt;
-&lt;h3 id="金字塔顶层概念与应用-concepts--applications"&gt;金字塔顶层：概念与应用 (Concepts &amp;amp; Applications)&lt;/h3&gt;
-&lt;hr&gt;
-&lt;h4 id="1-生成式ai-generative-ai"&gt;1. &lt;strong&gt;生成式AI (Generative AI)&lt;/strong&gt;&lt;/h4&gt;
-&lt;ul&gt;
-&lt;li&gt;&lt;strong&gt;名词解释&lt;/strong&gt;：
-生成式AI是一类人工智能的总称，它的核心能力是&lt;strong&gt;创造和生成全新的、原创的内容&lt;/strong&gt;，而不是仅仅做分析、分类或识别。这些内容可以是文本、图片、音频、代码、视频甚至是三维模型。&lt;/li&gt;
-&lt;li&gt;&lt;strong&gt;例子&lt;/strong&gt;：
-&lt;ul&gt;
-&lt;li&gt;输入“一只穿着宇航服的猫在月球上”，生成一张对应的图片（如Midjourney, Stable Diffusion）。&lt;/li&gt;
-&lt;li&gt;输入“帮我写一首关于夏天的诗”，生成一首诗（如GPT系列）。&lt;/li&gt;
-&lt;li&gt;输入一段旋律，生成完整的乐曲。&lt;/li&gt;
-&lt;/ul&gt;
-&lt;/li&gt;
-&lt;/ul&gt;
-&lt;h4 id="2-大语言模型-large-language-model-llm"&gt;2. &lt;strong&gt;大语言模型 (Large Language Model, LLM)&lt;/strong&gt;&lt;/h4&gt;
-&lt;ul&gt;
-&lt;li&gt;&lt;strong&gt;名词解释&lt;/strong&gt;：
-大语言模型是生成式AI在&lt;strong&gt;自然语言处理（NLP）&lt;strong&gt;领域最重要、最成功的应用。它特指那些在海量文本数据上进行训练、拥有巨量参数（通常在数十亿到数万亿之间）并能够理解和生成人类语言的模型。LLM的核心任务是&lt;/strong&gt;预测文本序列中下一个词的概率&lt;/strong&gt;。&lt;/li&gt;
-&lt;li&gt;&lt;strong&gt;与生成式AI的关系&lt;/strong&gt;：
-&lt;strong&gt;LLM是生成式AI的一个子集和典型代表&lt;/strong&gt;。可以说，生成式AI是“属”，LLM是“种”。所有LLM都是生成式AI，但生成式AI还包括图像生成模型、音频生成模型等。&lt;/li&gt;
-&lt;/ul&gt;
-&lt;h3 id="金字塔中层模型架构与训练方法-architecture--training"&gt;金字塔中层：模型架构与训练方法 (Architecture &amp;amp; Training)&lt;/h3&gt;
-&lt;p&gt;这一层解释了LLM是如何构建和训练出来的。&lt;/p&gt;</description></item><item><title>AI 笔记-本地大模型部署</title><link>https://namejlt.github.io/posts/tech/ai/note/local-llm/</link><pubDate>Thu, 22 May 2025 18:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/ai/note/local-llm/</guid><description>
-&lt;h2 id="概述"&gt;概述&lt;/h2&gt;
-&lt;p&gt;本文主要简述本地部署大模型以及使用。&lt;/p&gt;
-&lt;p&gt;本地部署大模型不仅可以保护数据隐私，还能降低API调用成本，减少网络延迟，并且在离线环境中使用。本文将详细介绍多种本地部署大模型的方法、步骤、验证过程以及适用场景，帮助读者成功在本地环境中运行自己的大语言模型。&lt;/p&gt;</description></item></channel></rss>
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;时效说明：&lt;/strong&gt; 原稿是 2025-06 的学习笔记；以下在 2026-12 核对后校正了“所有模型都用同一种架构”“4 位量化性能基本不变”等过度概括，并补充了截至 2026-12 更容易混淆的术语。架构的基本概念相对稳定，具体模型、版本和接口以官方模型卡与运行框架文档为准。&lt;/p&gt;</description></item><item><title>AI 笔记-本地大模型部署</title><link>https://namejlt.github.io/posts/tech/ai/note/local-llm/</link><pubDate>Thu, 22 May 2025 18:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/ai/note/local-llm/</guid><description>
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;版本与复核说明（截至 2026-12-29 核对）：&lt;/strong&gt; 原稿写于 2025-05，部分命令和项目名已经变化。本文把 Ollama、llama.cpp、vLLM、TextGen 的入口改为本次实际打开官方文档时看到的版本：Ollama 当前文档站是 &lt;code&gt;docs.ollama.com&lt;/code&gt;；llama.cpp 当前 README 使用 &lt;code&gt;llama cli&lt;/code&gt; / &lt;code&gt;llama serve&lt;/code&gt;；原 &lt;code&gt;text-generation-webui&lt;/code&gt; 仓库重定向到 &lt;code&gt;oobabooga/textgen&lt;/code&gt;；AutoGPTQ 官方仓库明确标记为不再维护。下面所有命令都是待你在自己环境验证的示例，&lt;strong&gt;本次审校没有在本机下载模型、安装推理引擎或声称命令已运行通过&lt;/strong&gt;。硬件、驱动、模型许可和版本请以官方页面为准；不要把旧博客里的“llama2 + auto-gptq + 旧 LangChain 导入”直接当作 2026 的默认方案。&lt;/p&gt;</description></item></channel></rss>

@@ -6,4 +6,4 @@
 &lt;h2 id="概述"&gt;概述&lt;/h2&gt;
 &lt;p&gt;本章将上一章的RAG理论落地为完整项目，使用DeepSeek + FAISS搭建一个本地知识库问答系统。项目覆盖PDF文本提取、文档分块、向量索引构建、语义搜索与问答链的全流程开发，并介绍GraphRAG的全局-局部搜索机制和Qwen-Agent的多级RAG应用。&lt;/p&gt;</description></item><item><title>AI 应用开发-006 RAG技术原理</title><link>https://namejlt.github.io/posts/tech/ai/app-dev/006-rag-tech/</link><pubDate>Wed, 28 May 2025 09:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/ai/app-dev/006-rag-tech/</guid><description>
 &lt;h2 id="概述"&gt;概述&lt;/h2&gt;
-&lt;p&gt;RAG（Retrieval-Augmented Generation，检索增强生成）是解决大模型&amp;quot;知识过时&amp;quot;和&amp;quot;幻觉&amp;quot;问题的核心技术。它通过在生成回答前先检索外部知识库，将相关上下文注入Prompt，使大模型的回答基于真实数据，而非仅依赖训练时的记忆。&lt;/p&gt;</description></item></channel></rss>
+&lt;p&gt;RAG（Retrieval-Augmented Generation，检索增强生成）在生成前检索外部资料并把证据放进上下文，能缓解知识过时与无依据生成，但&lt;strong&gt;不能消除幻觉&lt;/strong&gt;：检索可能漏召回，模型可能误读、拼接错误或忽略证据。它也不是“实时”的同义词，只有数据源、同步和版本都是最新的，检索结果才新鲜。&lt;/p&gt;</description></item></channel></rss>

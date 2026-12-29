@@ -1,7 +1,7 @@
 <!doctype html><html lang=zh data-figures><head><title>延迟队列 | LX 知识库</title><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><meta http-equiv=X-UA-Compatible content="IE=edge"><meta property="og:locale" content="zh"><meta property="og:type" content="article"><meta name=description content><meta name=twitter:card content="summary"><meta name=twitter:creator content><meta name=twitter:title content="延迟队列"><meta name=twitter:image content="https://namejlt.github.io/"><meta property="og:url" content="https://namejlt.github.io/tags/%E5%BB%B6%E8%BF%9F%E9%98%9F%E5%88%97/"><meta property="og:title" content="延迟队列"><meta property="og:description" content><meta property="og:image" content="https://namejlt.github.io/"><link rel=apple-touch-icon sizes=180x180 href=https://namejlt.github.io/icons/apple-touch-icon.png><link rel=icon type=image/png sizes=32x32 href=https://namejlt.github.io/icons/favicon-32x32.png><link rel=manifest href=https://namejlt.github.io/icons/site.webmanifest><link rel=canonical href=https://namejlt.github.io/tags/%E5%BB%B6%E8%BF%9F%E9%98%9F%E5%88%97/><link rel=alternate type=application/rss+xml href=https://namejlt.github.io/tags/%E5%BB%B6%E8%BF%9F%E9%98%9F%E5%88%97/index.xml title="LX 知识库"><link rel=preload href=https://namejlt.github.io/css/styles.dc38388a8f0b890e788bd3a99b7495d14e7d5ac4359ed3b49abeb778497863b284ad4cc7e496ef58c84139295f9bafed82f5a41345eda86bd2d429cccb7c2596.css integrity="sha512-3Dg4io8LiQ54i9Opm3SV0U59WsQ1ntO0mr63eEl4Y7KErUzH5JbvWMhBOSlfm6/tgvWkE0XtqGvS1CnMy3wllg==" as=style crossorigin=anonymous><link rel=preload href=https://namejlt.github.io/zh/js/bundle.9dc66a376405501ab5af64ef56800cc7cafad61de3519b3542c8f63884ec09ef3e4aba4fded834cfb4c3914c9c36a9119a521257f41dd42ef700ae29b305ddb8.js as=script integrity="sha512-ncZqN2QFUBq1r2TvVoAMx8r61h3jUZs1Qsj2OITsCe8+SrpP3tg0z7TDkUycNqkRmlISV/Qd1C73AK4pswXduA==" crossorigin=anonymous><link rel=stylesheet type=text/css href=https://namejlt.github.io/css/styles.dc38388a8f0b890e788bd3a99b7495d14e7d5ac4359ed3b49abeb778497863b284ad4cc7e496ef58c84139295f9bafed82f5a41345eda86bd2d429cccb7c2596.css integrity="sha512-3Dg4io8LiQ54i9Opm3SV0U59WsQ1ntO0mr63eEl4Y7KErUzH5JbvWMhBOSlfm6/tgvWkE0XtqGvS1CnMy3wllg==" crossorigin=anonymous></head><body data-code=100 data-lines=false id=documentTop data-lang=zh><header class=nav_header><nav class=nav><a href=https://namejlt.github.io/ class="nav_brand nav_item" title="LX 知识库">LX 知识库<div class=nav_close><div><svg class="icon"><title>open-menu</title><use xlink:href="#open-menu"/></svg>
 <svg class="icon"><title>closeme</title><use xlink:href="#closeme"/></svg></div></div></a><div class='nav_body nav_body_left'><div class=nav_parent><a href=https://namejlt.github.io/posts/ class=nav_item title=文章>文章</a></div><div class=nav_parent><a href=https://namejlt.github.io/tags/ class=nav_item title=标签>标签</a></div><div class=nav_parent><a href=https://namejlt.github.io/categories/ class=nav_item title=分类>分类</a></div><div class=nav_parent><a href=https://namejlt.github.io/about/ class=nav_item title=关于>关于</a></div><div class=follow><div class=color_mode><input type=checkbox class=color_choice id=mode></div></div></div></nav></header><main><div class="grid-inverse wrap content"><div><ul class=posts id=posts><li class=post_item><div class=excerpt><div class=excerpt_header><h3 class=post_link><a href=https://namejlt.github.io/posts/reading/note/quesiton/delay-queue-design/ title=延迟队列如何设计与实现>延迟队列如何设计与实现</a></h3><div class=post_meta><span><svg class="icon"><title>calendar</title><use xlink:href="#calendar"/></svg>
 </span><span class=post_date>May 10, 2026
-</span><span class=post_time>· 6 分钟阅读</span><span>&nbsp;· <a href=https://namejlt.github.io/tags/%E5%BB%B6%E8%BF%9F%E9%98%9F%E5%88%97/ title=延迟队列 class="post_tag button button_translucent">延迟队列
+</span><span class=post_time>· 13 分钟阅读</span><span>&nbsp;· <a href=https://namejlt.github.io/tags/%E5%BB%B6%E8%BF%9F%E9%98%9F%E5%88%97/ title=延迟队列 class="post_tag button button_translucent">延迟队列
 </a><a href=https://namejlt.github.io/tags/golang/ title=golang class="post_tag button button_translucent">golang
 </a><a href=https://namejlt.github.io/tags/redis/ title=Redis class="post_tag button button_translucent">Redis
 </a></span><span class=page_only>&nbsp;·<div class=post_share>分享到:
@@ -35,6 +35,8 @@
 </a><a href=https://namejlt.github.io/categories/%E6%8A%80%E6%9C%AF/golang/%E5%9F%BA%E7%A1%80/ class="post_tag button button_translucent" title=技术/golang/基础>技术/GOLANG/基础
 <span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/categories/%E6%8A%80%E6%9C%AF/java/%E5%9F%BA%E7%A1%80/ class="post_tag button button_translucent" title=技术/java/基础>技术/JAVA/基础
+<span class=button_tally>1</span>
+</a><a href=https://namejlt.github.io/categories/%E6%8A%80%E6%9C%AF/rust/%E5%AD%A6%E4%B9%A0/ class="post_tag button button_translucent" title=技术/rust/学习>技术/RUST/学习
 <span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/categories/%E6%8A%80%E6%9C%AF/%E6%BA%90%E7%A0%81%E9%98%85%E8%AF%BB/hugo/ class="post_tag button button_translucent" title=技术/源码阅读/hugo>技术/源码阅读/HUGO
 <span class=button_tally>1</span>
@@ -147,6 +149,8 @@
 <span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/qlora/ class="post_tag button button_translucent" title=qlora>QLORA
 <span class=button_tally>1</span>
+</a><a href=https://namejlt.github.io/tags/rust/ class="post_tag button button_translucent" title=rust>RUST
+<span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/schemastery/ class="post_tag button button_translucent" title=schemastery>SCHEMASTERY
 <span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/skywalking/ class="post_tag button button_translucent" title=skywalking>SKYWALKING
@@ -236,8 +240,6 @@
 </a><a href=https://namejlt.github.io/tags/%E6%A3%80%E7%B4%A2%E5%A2%9E%E5%BC%BA%E7%94%9F%E6%88%90/ class="post_tag button button_translucent" title=检索增强生成>检索增强生成
 <span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/%E6%A8%A1%E5%9E%8B%E7%BC%96%E6%8E%92/ class="post_tag button button_translucent" title=模型编排>模型编排
-<span class=button_tally>1</span>
-</a><a href=https://namejlt.github.io/tags/%E6%A8%A1%E5%9E%8B%E8%AF%84%E4%BC%B0/ class="post_tag button button_translucent" title=模型评估>模型评估
 <span class=button_tally>1</span></a><br><div class="post_tags_toggle button">所有标签</div><div class=post_tags><div class=tags_list><a href=https://namejlt.github.io/tags/a2a/ class="post_tag button button_translucent" data-position=1 title=a2a>A2A<span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/agent/ class="post_tag button button_translucent" data-position=19 title=agent>AGENT<span class=button_tally>19</span>
 </a><a href=https://namejlt.github.io/tags/agent-loop/ class="post_tag button button_translucent" data-position=1 title="agent loop">AGENT LOOP<span class=button_tally>1</span>
@@ -271,6 +273,7 @@
 </a><a href=https://namejlt.github.io/tags/qlora/ class="post_tag button button_translucent" data-position=1 title=qlora>QLORA<span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/rag/ class="post_tag button button_translucent" data-position=4 title=rag>RAG<span class=button_tally>4</span>
 </a><a href=https://namejlt.github.io/tags/redis/ class="post_tag button button_translucent" data-position=3 title=redis>REDIS<span class=button_tally>3</span>
+</a><a href=https://namejlt.github.io/tags/rust/ class="post_tag button button_translucent" data-position=1 title=rust>RUST<span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/schemastery/ class="post_tag button button_translucent" data-position=1 title=schemastery>SCHEMASTERY<span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/skywalking/ class="post_tag button button_translucent" data-position=1 title=skywalking>SKYWALKING<span class=button_tally>1</span>
 </a><a href=https://namejlt.github.io/tags/text2sql/ class="post_tag button button_translucent" data-position=1 title=text2sql>TEXT2SQL<span class=button_tally>1</span>

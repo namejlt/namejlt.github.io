@@ -2,4 +2,4 @@
 &lt;h2 id="概述"&gt;概述&lt;/h2&gt;
 &lt;p&gt;工具（Tool）是模型接触世界的唯一通道，也是插件最核心的能力形态。官方教程用 20 行代码演示了最小工具；本篇把工具&lt;strong&gt;当作一份合同&lt;/strong&gt;来拆解：模型看到什么、参数怎么校验、执行受什么约束、返回值是什么结构、界面怎么渲染——五层契约逐层讲透，外加 PTC（程序化调用）模式下的设计准则。学完后你写的工具，模型一用就顺。&lt;/p&gt;</description></item><item><title>AI 应用开发-010 Function Calling项目实战</title><link>https://namejlt.github.io/posts/tech/ai/app-dev/010-function-calling-project/</link><pubDate>Sun, 01 Jun 2025 09:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/ai/app-dev/010-function-calling-project/</guid><description>
 &lt;h2 id="概述"&gt;概述&lt;/h2&gt;
-&lt;p&gt;Function Calling是大模型连接外部世界的桥梁，让AI从&amp;quot;只能说话&amp;quot;进化为&amp;quot;能做事&amp;quot;。本章将通过三个完整项目——数据库查询可视化、智能日程管理、金融投顾助手，深入实践Function Calling在真实业务场景中的应用，涵盖多工具编排、错误处理和结果可视化。&lt;/p&gt;</description></item></channel></rss>
+&lt;p&gt;Function Calling 让模型按约定参数请求应用执行外部操作，但“模型会发起调用”不等于“应用可以安全执行”。本章保留 2025-06 的三个入门项目，并把最容易演示成功、上线失败的环节补上：只读数据库、查询结果与图表绑定、会话状态、工具异常、写操作确认以及模拟数据标识。&lt;/p&gt;</description></item></channel></rss>

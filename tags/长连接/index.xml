@@ -2,4 +2,5 @@
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;
 &lt;p&gt;即时通讯、实时推送等场景需要WebSocket长连接。如何管理百万级长连接？连接心跳、重连、消息推送、集群广播如何设计？&lt;/p&gt;
 &lt;h2 id="回答"&gt;回答&lt;/h2&gt;
-&lt;p&gt;WebSocket长连接系统的核心挑战是连接管理和消息路由。单机可支撑数万连接，百万级连接需要集群化方案，且需要解决连接迁移、消息广播和状态同步问题。&lt;/p&gt;</description></item></channel></rss>
+&lt;blockquote&gt;
+&lt;p&gt;截至 2026-12 核对。WebSocket 握手与帧格式依据 RFC 6455；Go 示例按 &lt;code&gt;gorilla/websocket&lt;/code&gt; v1.5.x 的公开文档说明。文中规模数字仅用于容量估算，不能替代目标机器的压测结果。&lt;/p&gt;</description></item></channel></rss>

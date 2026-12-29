@@ -3,18 +3,15 @@
 &lt;p&gt;本文将为你详细剖析和设计一个能够支撑几十万甚至百万人级别巨型群聊的系统。这在业界通常被称为 &amp;ldquo;Mega Group&amp;rdquo; 或 &amp;ldquo;Super Group&amp;rdquo;，是即时通讯（IM）系统中最具挑战性的场景之一。&lt;/p&gt;</description></item><item><title>订单系统设计</title><link>https://namejlt.github.io/posts/tech/practice/design/order-system/</link><pubDate>Sat, 06 Sep 2025 09:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/practice/design/order-system/</guid><description>
 &lt;h2 id="订单系统设计"&gt;订单系统设计&lt;/h2&gt;
 &lt;p&gt;本文要设计一个订单系统，并提供一套完整、可扩展、高可用的架构方案。&lt;/p&gt;
-&lt;hr&gt;
-&lt;h3 id="1-概述-overview"&gt;&lt;strong&gt;1. 概述 (Overview)&lt;/strong&gt;&lt;/h3&gt;
-&lt;h4 id="11-设计目标"&gt;&lt;strong&gt;1.1. 设计目标&lt;/strong&gt;&lt;/h4&gt;
-&lt;p&gt;订单系统是电商交易流程的核心，其稳定性、可扩展性和性能直接影响用户体验和公司营收。本次设计旨在构建一个具备以下特点的现代化订单系统：&lt;/p&gt;</description></item><item><title>评论系统设计</title><link>https://namejlt.github.io/posts/tech/practice/design/comment-system/</link><pubDate>Tue, 26 Aug 2025 19:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/practice/design/comment-system/</guid><description>
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;审校提示（截至 2026-12 核对）&lt;/strong&gt;：原文的金额用整数“分”、交易快照、状态历史、幂等和 Saga 意识都是正确方向。但“Redis 预扣库存后发 RocketMQ 半消息，失败就归还库存”不能当作可靠的分布式事务；RocketMQ 事务消息只绑定生产者本地事务与消息，不负责跨库存、优惠券的原子提交。支付回调、超时关单、退款、分片查询也必须有独立的幂等和状态机边界，详见文末“工程审校与补强”。&lt;/p&gt;</description></item><item><title>评论系统设计</title><link>https://namejlt.github.io/posts/tech/practice/design/comment-system/</link><pubDate>Tue, 26 Aug 2025 19:00:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/practice/design/comment-system/</guid><description>
 &lt;h2 id="评论系统设计"&gt;评论系统设计&lt;/h2&gt;
 &lt;p&gt;本文要设计一个评论系统，参考“大众点评”的实现。&lt;/p&gt;
-&lt;h3 id="1-核心挑战分析-core-challenges"&gt;&lt;strong&gt;1. 核心挑战分析 (Core Challenges)&lt;/strong&gt;&lt;/h3&gt;
-&lt;p&gt;设计一个“大众点评”级别的评论系统，我们面临的核心挑战与通用网站的评论系统有显著不同，主要体现在以下几个方面：&lt;/p&gt;</description></item><item><title>股票证券系统设计</title><link>https://namejlt.github.io/posts/tech/practice/design/security-system/</link><pubDate>Tue, 19 Aug 2025 09:20:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/practice/design/security-system/</guid><description>
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;审校提示（截至 2026-12 核对）&lt;/strong&gt;：原文的分层、读写分离和缓存思路仍然成立；但“提交数据库后在 goroutine 里发 MQ / 清缓存”、把审核状态当作单一布尔值、以及只按热度值做分页，都不足以支撑可恢复的一致性。下文的技术选型和实现细节，以文末“工程审校与补强”为准。&lt;/p&gt;</description></item><item><title>股票证券系统设计</title><link>https://namejlt.github.io/posts/tech/practice/design/security-system/</link><pubDate>Tue, 19 Aug 2025 09:20:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/practice/design/security-system/</guid><description>
 &lt;h2 id="股票证券系统设计"&gt;股票证券系统设计&lt;/h2&gt;
 &lt;p&gt;本文将详细设计一个股票证券软件的服务端。这份设计文档将涵盖项目目标、系统架构、功能模块、核心技术难点分析及解决方案，旨在构建一个高性能、高可用、高安全性的证券交易服务端系统。&lt;/p&gt;</description></item><item><title>短链系统设计</title><link>https://namejlt.github.io/posts/tech/practice/design/short-url/</link><pubDate>Thu, 10 Jul 2025 11:20:00 +0800</pubDate><guid>https://namejlt.github.io/posts/tech/practice/design/short-url/</guid><description>
 &lt;h2 id="短链系统设计"&gt;短链系统设计&lt;/h2&gt;
 &lt;p&gt;本文将详细设计一个高性能、高可用的域名短链系统。我们将遵循标准的软件设计流程，从需求分析到详细设计，并提供关键部分的Go伪代码实现思路。&lt;/p&gt;
-&lt;hr&gt;
-&lt;h3 id="1-需求分析-requirements-analysis"&gt;1. 需求分析 (Requirements Analysis)&lt;/h3&gt;
-&lt;p&gt;首先，明确功能性和非功能性需求。&lt;/p&gt;</description></item></channel></rss>
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;审校提示（截至 2026-12 核对）&lt;/strong&gt;：原文的容量换算、Base62、缓存穿透/击穿、布隆过滤思路仍然可用；但要纠正四点：64 位 Snowflake 经 Base62 编码不可能“通常只有 7–8 位”，随机短片段的碰撞概率算错会让线上产生覆盖；301 永久重定向会让浏览器/代理长期缓存，不能按普通“统计跳转”使用；Bloom 只能判“可能存在”，且不能删除；缓存回源时数据库超时不能被当成 &lt;code&gt;404&lt;/code&gt;。新增边界见文末。&lt;/p&gt;</description></item></channel></rss>

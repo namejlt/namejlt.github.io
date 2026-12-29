@@ -2,4 +2,7 @@
 &lt;h2 id="问题"&gt;问题&lt;/h2&gt;
 &lt;p&gt;golang应用是否有必要在docker容器中运行？&lt;/p&gt;
 &lt;h2 id="回答"&gt;回答&lt;/h2&gt;
-&lt;p&gt;对于Go（又称Golang）开发者而言，一个常见的问题是：是否真的有必要将应用放置在Docker容器中运行？Go语言以其静态编译、无外部依赖的特性著称，生成的可执行文件本身就具备了良好的移植性。那么，再套上一层Docker，究竟是锦上添花，还是多此一举？&lt;/p&gt;</description></item></channel></rss>
+&lt;blockquote&gt;
+&lt;p&gt;截至 2026-12 核对。下面的“容器”默认指 Linux OCI 容器；运行时行为以实际的 &lt;code&gt;go version -m&lt;/code&gt; 输出和部署环境为准。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;对于 Go（又称 Golang）开发者而言，一个常见的问题是：是否真的有必要将应用放置在 Docker 容器中运行？Go 语言以静态编译、部署简单著称，那么再套上一层容器，究竟是锦上添花，还是多此一举？答案不是非黑即白：Go 的独立部署能力强，但容器提供了交付、调度与隔离的标准化边界；是否值得，要看你需要哪些边界以及愿意承担多少运维成本。&lt;/p&gt;</description></item></channel></rss>
