@@ -1,6 +1,7 @@
 ---
 title: "AI 应用开发-010 Function Calling项目实战"
 date: 2025-06-01T09:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/应用开发"]
@@ -9,7 +10,11 @@ tags: ["AI", "应用开发", "大模型", "Function Calling", "项目实战"]
 
 ## 概述
 
-Function Calling是大模型连接外部世界的桥梁，让AI从"只能说话"进化为"能做事"。本章将通过三个完整项目——数据库查询可视化、智能日程管理、金融投顾助手，深入实践Function Calling在真实业务场景中的应用，涵盖多工具编排、错误处理和结果可视化。
+Function Calling 让模型按约定参数请求应用执行外部操作，但“模型会发起调用”不等于“应用可以安全执行”。本章保留 2025-06 的三个入门项目，并把最容易演示成功、上线失败的环节补上：只读数据库、查询结果与图表绑定、会话状态、工具异常、写操作确认以及模拟数据标识。
+
+> **截至 2026-12 核对。** 本文代码沿用阿里云 DashScope 的 `Generation.call` 历史写法，便于与原文对照；该调用方式目前仍在百炼的兼容范围内，[Qwen4-Max 官方文档](https://help.aliyun.com/zh/model-studio/qwen4-max)同时列出 DashScope、OpenAI Chat Completions、Responses 与 Anthropic Messages 接口。新项目应优先选用团队已有的统一网关并固定模型快照，不要假定本文的 `qwen-plus` 永远指向同一能力版本。Function Calling 的参数规范以所选接口为准，参见[百炼工具调用文档](https://help.aliyun.com/zh/model-studio/qwen-function-calling)。本章不连接真实行情或券商系统；金融项目全部是可离线运行的模拟数据。
+
+**系列位置：**[上一篇：LangChain](/posts/tech/ai/app-dev/009-langchain/) · [下一篇：MCP 与 A2A](/posts/tech/ai/app-dev/011-MCP-A2A/)
 
 ## 一、项目一：数据库查询可视化助手
 
@@ -20,17 +25,25 @@ Function Calling是大模型连接外部世界的桥梁，让AI从"只能说话"
 ### 1.2 完整实现
 
 ```python
+from __future__ import annotations
+
 import dashscope
-import sqlite3
 import json
 import logging
 import os
-from typing import Optional
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from uuid import uuid4
+
+import pandas as pd
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-dashscope.api_key = os.getenv("DASHSCOPE_API_KEY", "sk-xxx")
+dashscope.api_key = os.environ["DASHSCOPE_API_KEY"]  # 缺少时立即失败，不发送占位密钥
+MAX_ROWS = 200
 
 
 DB_SCHEMA = """
@@ -81,63 +94,123 @@ functions = [
                 "y_field": {
                     "type": "string",
                     "description": "Y轴字段名"
+                },
+                "series_field": {
+                    "type": "string",
+                    "description": "可选分组字段，例如 region；折线图用不同颜色区分各组"
                 }
             },
-            "required": ["chart_type", "title", "x_field", "y_field"]
+            "required": ["chart_type", "title", "x_field", "y_field"],
+            "additionalProperties": False
         }
     }
 ]
 
 
-def query_database(sql: str) -> str:
-    dangerous = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "CREATE"]
-    if any(kw in sql.upper() for kw in dangerous):
-        return json.dumps({"error": "仅允许SELECT查询"})
+class AnalyticsTools:
+    """一次会话一个实例：图表只能使用本会话最近一次查询的结果。"""
 
-    try:
-        conn = sqlite3.connect("sales.db")
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute(sql)
-        rows = [dict(row) for row in cursor.fetchall()]
-        conn.close()
-        return json.dumps(rows[:100], ensure_ascii=False, default=str)
-    except Exception as e:
-        return json.dumps({"error": str(e)})
+    def __init__(self, db_path: str = "sales.db", output_dir: str = "output"):
+        self.db_path = db_path
+        self.output_dir = Path(output_dir)
+        self.last_result: pd.DataFrame | None = None
 
+    def query_database(self, sql: str) -> str:
+        if not isinstance(sql, str) or not sql.strip():
+            return json.dumps({"error": "sql 必须是非空字符串"}, ensure_ascii=False)
 
-def visualize_data(chart_type: str, title: str, x_field: str, y_field: str) -> str:
-    import plotly.express as px
-    import pandas as pd
+        def only_read(action, arg1, arg2, dbname, trigger):
+            allowed = {
+                sqlite3.SQLITE_SELECT,
+                sqlite3.SQLITE_READ,
+                sqlite3.SQLITE_FUNCTION,
+                sqlite3.SQLITE_RECURSIVE,
+            }
+            return sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY
 
-    try:
-        conn = sqlite3.connect("sales.db")
-        df = pd.read_sql("SELECT * FROM sales", conn)
-        conn.close()
+        deadline = time.monotonic() + 2.0
+        try:
+            # 文件以只读模式打开；authorizer 再拒绝 ATTACH、PRAGMA 写和所有写操作。
+            # 这不是靠关键字黑名单：注释、子查询、CTE 都不会把 DROP 等词误判成语句。
+            uri = f"{Path(self.db_path).resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                conn.set_authorizer(only_read)
+                conn.set_progress_handler(
+                    lambda: int(time.monotonic() > deadline), 10_000
+                )
+                cursor = conn.execute(sql)
+                if cursor.description is None:
+                    raise ValueError("SQL 没有返回结果集")
+                columns = [item[0] for item in cursor.description]
+                rows = [tuple(row) for row in cursor.fetchmany(MAX_ROWS + 1)]
 
-        if chart_type == "bar":
-            fig = px.bar(df, x=x_field, y=y_field, title=title)
-        elif chart_type == "line":
-            fig = px.line(df, x=x_field, y=y_field, title=title)
-        elif chart_type == "pie":
-            fig = px.pie(df, names=x_field, values=y_field, title=title)
-        else:
-            return json.dumps({"error": f"不支持的图表类型: {chart_type}"})
+            if len(rows) > MAX_ROWS:
+                return json.dumps(
+                    {"error": f"结果超过 {MAX_ROWS} 行，请先用 SQL 聚合、筛选或分页"},
+                    ensure_ascii=False,
+                )
+            df = pd.DataFrame(rows, columns=columns)
+            self.last_result = df
+            return json.dumps(
+                {
+                    "columns": columns,
+                    "row_count": len(df),
+                    "rows": df.to_dict(orient="records"),
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+        except (sqlite3.Error, ValueError) as exc:
+            return json.dumps({"error": f"查询失败: {exc}"}, ensure_ascii=False)
 
-        output_path = f"output/{title.replace(' ', '_')}.html"
-        fig.write_html(output_path)
-        return json.dumps({"status": "success", "path": output_path})
-    except Exception as e:
-        return json.dumps({"error": str(e)})
+    def visualize_data(
+        self,
+        chart_type: str,
+        title: str,
+        x_field: str,
+        y_field: str,
+        series_field: str = "",
+    ) -> str:
+        try:
+            import plotly.express as px
 
+            df = self.last_result
+            if df is None or df.empty:
+                return json.dumps({"error": "请先调用 query_database"}, ensure_ascii=False)
+            needed = {x_field, y_field} | ({series_field} if series_field else set())
+            missing = needed - set(df.columns)
+            if missing:
+                return json.dumps({"error": f"结果中不存在字段: {sorted(missing)}"}, ensure_ascii=False)
 
-FUNCTION_MAP = {
-    "query_database": query_database,
-    "visualize_data": visualize_data
-}
+            color = series_field or None
+            if chart_type == "bar":
+                fig = px.bar(df, x=x_field, y=y_field, color=color, title=title)
+            elif chart_type == "line":
+                fig = px.line(
+                    df.sort_values(x_field), x=x_field, y=y_field,
+                    color=color, markers=True, title=title,
+                )
+            elif chart_type == "pie":
+                values = pd.to_numeric(df[y_field], errors="raise")
+                if (values < 0).any():
+                    return json.dumps({"error": "饼图数值不得为负"}, ensure_ascii=False)
+                fig = px.pie(df, names=x_field, values=y_field, title=title)
+            else:
+                return json.dumps({"error": f"不支持的图表类型: {chart_type}"}, ensure_ascii=False)
+
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            # 不用模型生成的标题拼路径，避免 ../ 和重名覆盖。
+            output_path = self.output_dir / f"chart-{uuid4().hex}.html"
+            fig.write_html(output_path, include_plotlyjs="cdn")
+            return json.dumps({"status": "success", "path": str(output_path)}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"error": f"绘图失败: {exc}"}, ensure_ascii=False)
 
 
 def run_conversation(query: str, max_rounds: int = 5) -> str:
+    tools = AnalyticsTools()
     messages = [{"role": "user", "content": query}]
 
     system_msg = {
@@ -151,7 +224,7 @@ def run_conversation(query: str, max_rounds: int = 5) -> str:
     }
     messages.insert(0, system_msg)
 
-    for round_num in range(max_rounds):
+    for _ in range(max_rounds):
         response = dashscope.Generation.call(
             model="qwen-plus",
             messages=messages,
@@ -164,16 +237,25 @@ def run_conversation(query: str, max_rounds: int = 5) -> str:
 
         choice = response.output.choices[0]
         message = choice.message
-        messages.append(message)
+        messages.append(dict(message))
 
         if choice.finish_reason == "function_call":
             func_call = message.function_call
             func_name = func_call["name"]
-            func_args = json.loads(func_call["arguments"])
-
-            logger.info(f"调用函数: {func_name}, 参数: {func_args}")
-
-            func_result = FUNCTION_MAP[func_name](**func_args)
+            try:
+                func_args = json.loads(func_call["arguments"])
+                if not isinstance(func_args, dict):
+                    raise ValueError("arguments 必须是 JSON 对象")
+            except (json.JSONDecodeError, ValueError) as exc:
+                func_result = json.dumps({"error": f"参数不是合法 JSON 对象: {exc}"}, ensure_ascii=False)
+                func_name = func_call["name"]
+            else:
+                handler = getattr(tools, func_name, None)
+                if handler is None:
+                    func_result = json.dumps({"error": f"未知工具: {func_name}"}, ensure_ascii=False)
+                else:
+                    logger.info("调用函数 %s, 参数 %s", func_name, func_args)
+                    func_result = handler(**func_args)
 
             messages.append({
                 "role": "function",
@@ -181,7 +263,7 @@ def run_conversation(query: str, max_rounds: int = 5) -> str:
                 "content": func_result
             })
         else:
-            return message.content
+            return message.content or ""
 
     return "达到最大轮次限制"
 
@@ -221,7 +303,7 @@ if __name__ == "__main__":
 
     queries = [
         "各产品类别的总销售额是多少？用柱状图展示",
-        "华东和华南区域的销售趋势对比，用折线图展示"
+        "华东和华南各月销售额趋势对比，用折线图展示"
     ]
 
     for q in queries:
@@ -229,6 +311,8 @@ if __name__ == "__main__":
         result = run_conversation(q)
         print(f"助手: {result}")
 ```
+
+运行项目一前安装 `dashscope pandas plotly` 并准备真实 `DASHSCOPE_API_KEY`；SQL 与绘图工具本身不需要模型密钥，可在单元测试中直接调用。`plotly` 缺失时绘图工具返回明确错误，不影响只读查询测试。
 
 ## 二、项目二：智能日程管理助手
 
@@ -252,6 +336,7 @@ dashscope.api_key = os.getenv("DASHSCOPE_API_KEY", "sk-xxx")
 
 
 schedule_db: list[dict] = []
+next_schedule_id = 1
 
 
 schedule_functions = [
@@ -297,7 +382,20 @@ schedule_functions = [
 
 
 def add_schedule(title: str, date: str, time: str, duration_minutes: int = 60, location: str = "") -> str:
-    schedule_id = len(schedule_db) + 1
+    global next_schedule_id
+    try:
+        if not title.strip():
+            return json.dumps({"status": "error", "message": "标题不能为空"}, ensure_ascii=False)
+        datetime.strptime(date, "%Y-%m-%d")
+        datetime.strptime(time, "%H:%M")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": f"日期或时间格式错误: {exc}"}, ensure_ascii=False)
+    if not 1 <= duration_minutes <= 24 * 60:
+        return json.dumps({"status": "error", "message": "时长须在 1 到 1440 分钟之间"}, ensure_ascii=False)
+
+    # 删除后再新增也不能复用旧 ID；生产环境应由数据库序列生成。
+    schedule_id = next_schedule_id
+    next_schedule_id += 1
     schedule = {
         "id": schedule_id,
         "title": title,
@@ -316,6 +414,8 @@ def query_schedule(date: str = "", date_range_start: str = "", date_range_end: s
     if date:
         results = [s for s in results if s["date"] == date]
     if date_range_start and date_range_end:
+        if date_range_start > date_range_end:
+            return json.dumps({"status": "error", "message": "开始日期不能晚于结束日期"}, ensure_ascii=False)
         results = [s for s in results if date_range_start <= s["date"] <= date_range_end]
     results.sort(key=lambda x: (x["date"], x["time"]))
     return json.dumps(results, ensure_ascii=False)
@@ -337,12 +437,10 @@ SCHEDULE_FUNC_MAP = {
 }
 
 
-def schedule_chat(query: str, messages: list = None, max_rounds: int = 5) -> str:
-    if messages is None:
-        messages = [{
-            "role": "system",
-            "content": "你是一个智能日程管理助手。今天是2025-06-01。帮助用户管理日程，包括添加、查询和删除。"
-        }]
+def schedule_chat(query: str, messages: list, max_rounds: int = 5) -> str:
+    """传入同一个 messages 列表，才会保留跨轮次的 tool 结果与上下文。"""
+    if not messages:
+        raise ValueError("messages 必须由调用方初始化并持续复用")
 
     messages.append({"role": "user", "content": query})
 
@@ -359,19 +457,26 @@ def schedule_chat(query: str, messages: list = None, max_rounds: int = 5) -> str
 
         choice = response.output.choices[0]
         message = choice.message
-        messages.append(message)
+        messages.append(dict(message))
 
         if choice.finish_reason == "function_call":
             func_call = message.function_call
             func_name = func_call["name"]
-            func_args = json.loads(func_call["arguments"])
-
-            logger.info(f"调用: {func_name}({func_args})")
-            result = SCHEDULE_FUNC_MAP[func_name](**func_args)
+            try:
+                func_args = json.loads(func_call["arguments"])
+                if not isinstance(func_args, dict):
+                    raise ValueError("arguments 必须是 JSON 对象")
+                handler = SCHEDULE_FUNC_MAP.get(func_name)
+                if handler is None:
+                    raise ValueError(f"未知工具: {func_name}")
+                logger.info("调用: %s(%s)", func_name, func_args)
+                result = handler(**func_args)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                result = json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
 
             messages.append({"role": "function", "name": func_name, "content": result})
         else:
-            return message.content
+            return message.content or ""
 
     return "达到最大轮次限制"
 
@@ -383,10 +488,14 @@ if __name__ == "__main__":
         "帮我查一下这周的所有日程"
     ]
 
-    messages = None
+    # 日期是历史日志快照，固定为 2025-06-01；真实服务应在每轮请求注入带时区的当前时间。
+    messages = [{
+        "role": "system",
+        "content": "你是一个智能日程管理助手。今天是2025-06-01。帮助用户管理日程，包括添加、查询和删除。"
+    }]
     for q in queries:
         print(f"\n用户: {q}")
-        result = schedule_chat(q, messages)
+        result = schedule_chat(q, messages)  # 不重新赋值：原代码传 None，跨轮上下文实际每次都丢失
         print(f"助手: {result}")
 ```
 
@@ -414,18 +523,16 @@ dashscope.api_key = os.getenv("DASHSCOPE_API_KEY", "sk-xxx")
 finance_functions = [
     {
         "name": "get_user_portfolio",
-        "description": "获取用户持仓信息",
+        "description": "获取当前已认证用户的演示持仓；用户身份由服务端绑定",
         "parameters": {
             "type": "object",
-            "properties": {
-                "user_id": {"type": "string", "description": "用户ID"}
-            },
-            "required": ["user_id"]
+            "properties": {},
+            "additionalProperties": False
         }
     },
     {
         "name": "get_stock_price",
-        "description": "获取股票实时行情",
+        "description": "获取演示用模拟行情；数据不是实时行情，不能据此交易",
         "parameters": {
             "type": "object",
             "properties": {
@@ -436,7 +543,7 @@ finance_functions = [
     },
     {
         "name": "get_market_news",
-        "description": "获取市场新闻",
+        "description": "获取演示用模拟新闻；不是实时新闻",
         "parameters": {
             "type": "object",
             "properties": {
@@ -468,16 +575,18 @@ def get_user_portfolio(user_id: str) -> str:
 
 
 def get_stock_price(symbol: str) -> str:
-    random.seed(hash(symbol))
+    # 使用局部 RNG：不污染全局随机状态，也不依赖每个进程都会变化的 str hash。
+    rng = random.Random(f"mock-quote:{symbol}")
     base_prices = {"600519": 1850, "000858": 155, "601318": 48}
-    base = base_prices.get(symbol, random.uniform(10, 200))
-    price = round(base * random.uniform(0.95, 1.05), 2)
-    change = round(random.uniform(-3, 3), 2)
+    base = base_prices.get(symbol, rng.uniform(10, 200))
+    price = round(base * rng.uniform(0.95, 1.05), 2)
+    change = round(rng.uniform(-3, 3), 2)
     return json.dumps({
+        "data_status": "mock",
         "symbol": symbol,
         "price": price,
         "change_percent": change,
-        "volume": random.randint(10000, 1000000)
+        "volume": rng.randint(10000, 1000000)
     }, ensure_ascii=False)
 
 
@@ -487,29 +596,34 @@ def get_market_news(category: str = "宏观") -> str:
         "行业": ["白酒行业Q1业绩整体向好", "保险业数字化转型加速"],
         "个股": ["贵州茅台发布年报，营收增长15%", "中国平安推出AI理赔服务"]
     }
-    return json.dumps({"category": category, "headlines": news_map.get(category, [])}, ensure_ascii=False)
-
-
-FINANCE_FUNC_MAP = {
-    "get_user_portfolio": get_user_portfolio,
-    "get_stock_price": get_stock_price,
-    "get_market_news": get_market_news
-}
+    return json.dumps({
+        "data_status": "mock",
+        "category": category,
+        "headlines": news_map.get(category, []),
+    }, ensure_ascii=False)
 
 
 def finance_advisor(query: str, user_id: str = "user001") -> str:
-    system_prompt = f"""你是一位专业的金融投资顾问。请基于用户持仓和市场数据给出投资建议。
+    system_prompt = """你是一个金融数据分析演示助手。所有持仓、行情和新闻均由本地 mock 函数生成，不是实时数据。
 
 注意：
-1. 所有投资建议仅供参考，不构成投资推荐
-2. 基于实时数据给出分析
-3. 考虑用户的风险偏好
-4. 建议要具体可执行"""
+1. 开头必须标注“以下分析基于模拟数据”
+2. 只能复述工具返回的数值，不得补造实时价格、收益或新闻
+3. 不得声称能预测价格或保证收益；区分事实、情景假设与局限
+4. 需要交易时提示由用户另行核验数据并走正式授权流程"""
 
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": query}
     ]
+
+    # 身份绑定在服务端闭包里：模型既看不到也不需要提供 user_id，
+    # 不能通过改参数读取另一个用户的持仓。
+    bound_tools = {
+        "get_user_portfolio": lambda: get_user_portfolio(user_id),
+        "get_stock_price": get_stock_price,
+        "get_market_news": get_market_news,
+    }
 
     for _ in range(5):
         response = dashscope.Generation.call(
@@ -524,20 +638,24 @@ def finance_advisor(query: str, user_id: str = "user001") -> str:
 
         choice = response.output.choices[0]
         message = choice.message
-        messages.append(message)
+        messages.append(dict(message))
 
         if choice.finish_reason == "function_call":
             func_call = message.function_call
             func_name = func_call["name"]
-            func_args = json.loads(func_call["arguments"])
-
-            if func_name == "get_user_portfolio" and "user_id" not in func_args:
-                func_args["user_id"] = user_id
-
-            result = FINANCE_FUNC_MAP[func_name](**func_args)
+            try:
+                func_args = json.loads(func_call["arguments"])
+                if not isinstance(func_args, dict):
+                    raise ValueError("arguments 必须是 JSON 对象")
+                handler = bound_tools.get(func_name)
+                if handler is None:
+                    raise ValueError(f"未知工具: {func_name}")
+                result = handler(**func_args)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                result = json.dumps({"error": str(exc)}, ensure_ascii=False)
             messages.append({"role": "function", "name": func_name, "content": result})
         else:
-            return message.content
+            return message.content or ""
 
     return "分析超时，请稍后重试"
 
@@ -565,11 +683,11 @@ if __name__ == "__main__":
 | 清晰描述 | 函数描述要具体明确 | "查询指定城市的实时天气"而非"查天气" |
 | 参数校验 | 在工具内部做参数校验 | 检查日期格式、股票代码有效性 |
 | 错误处理 | 返回结构化错误信息 | `{"error": "城市不存在"}` |
-| 幂等性 | 相同输入返回相同结果 | 查询类操作天然幂等 |
+| 幂等性 | 重试不会重复副作用 | 写操作使用幂等键；查询也可能随时间变化，不等于天然幂等 |
 
 ### 4.2 多工具编排技巧
 
-1. **工具数量控制**：单次对话不超过10个工具，避免模型选择困难
+1. **工具数量控制**：从少量、边界清晰的工具起步，用真实任务集测选择准确率；“不超过 10 个”只是经验起点，不是硬阈值
 2. **工具分组**：按场景分组工具，不同场景使用不同工具集
 3. **依赖管理**：如果工具B依赖工具A的结果，在Prompt中说明执行顺序
 4. **结果缓存**：对频繁调用的工具结果进行缓存
@@ -581,7 +699,17 @@ if __name__ == "__main__":
 | 模型不调用工具 | Prompt不够明确 | 在Prompt中明确指示何时使用工具 |
 | 参数格式错误 | 模型生成不规范 | 工具内部做参数校验和类型转换 |
 | 循环调用 | 模型反复调用同一工具 | 设置max_rounds限制 |
-| 响应慢 | 工具执行耗时 | 异步执行 + 超时控制 |
+| 响应慢 | 工具执行耗时 | 设置超时、取消与幂等重试；不要让所有工具默认并行写库 |
+
+### 4.4 从演示走向生产
+
+1. **权限在服务端判定**：模型传来的 `user_id`、SQL、文件路径和 URL 都是不可信输入。身份从登录态绑定；数据库使用只读账号或只读连接，文件访问限制在允许目录，出站请求校验域名并阻止内网地址。
+2. **区分“模型参数错误”与“基础设施错误”**：JSON 不合法、缺参数可把结构化错误回给模型让其修正一次；权限拒绝、超时、下游 5xx 不应无限重试。设置总轮次、总超时、令牌和费用预算。
+3. **写操作单独设计**：查询可以自动执行；删除日程、下单、转账一类操作要显示参数摘要并取得明确确认，使用幂等键防止重试重复执行。不要把“模型说已成功”当作业务成功的证据，以工具返回和数据库状态为准。
+4. **验证而不是只看对话**：用伪造响应测试多轮消息结构，用固定用例检查选错工具、恶意 SQL、未知字段和超时。本文的本地工具部分可以在单元测试中直接运行；三个模型调用函数需要配置 `DASHSCOPE_API_KEY` 才能做真实 API 验证，正文不把未执行的远程调用写成实测结果。
+5. **当前接口迁移点**：若使用新版 `tools` 参数，模型返回 `tool_calls` 列表，每个元素带 `id`；应用需逐个执行，并以 `role: "tool"`、对应 `tool_call_id` 回传结果，支持并行调用。原先的 `functions` / `function_call` 示例只演示一轮一个调用，不能直接当作并行工具实现。
+
+核对来源：[DashScope 工具调用文档](https://help.aliyun.com/zh/model-studio/qwen-function-calling)、[Qwen4-Max 模型与 API 兼容性](https://help.aliyun.com/zh/model-studio/qwen4-max)、[SQLite `query_only`](https://www.sqlite.org/pragma.html#pragma_query_only)、[SQLite authorizer](https://www.sqlite.org/c3ref/set_authorizer.html)。
 
 ## 总结
 
@@ -589,6 +717,6 @@ if __name__ == "__main__":
 
 1. **数据库查询可视化**：自然语言→SQL→执行→可视化，展示了多工具协作流程
 2. **智能日程管理**：增删查改操作，展示了CRUD类Function Calling的实现
-3. **金融投顾助手**：实时数据获取+分析建议，展示了数据驱动的智能决策
+3. **金融数据分析演示**：用明确标注的模拟持仓、行情与新闻验证工具调用，不把 mock 输出包装成实时行情或真实投顾结论
 
-核心经验：Function Calling的关键在于工具设计——描述要清晰、参数要规范、错误要可控。好的工具设计可以让模型更准确地选择和调用工具。
+核心经验：Function Calling 的可靠性来自端到端约束——清楚的工具契约、服务端权限、可验证的参数与返回值、有限的重试和清楚的失败提示。模型只负责提出调用意图，执行与责任边界始终在应用侧。

@@ -1,6 +1,7 @@
 ---
 title: "AI 应用开发-003 AI辅助编程工具 cursor"
 date: 2025-05-25T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/应用开发"]
@@ -13,9 +14,11 @@ AI编程工具正经历从"代码补全"到"全局智能协作"的飞跃。Curso
 
 本文系统梳理Cursor的历史、基础用法、规则最佳实践、12条高效心法、MCP自动化，以及实战案例，助你全面掌握AI编程新时代的核心工具。
 
+**截至 2026-12 核对。** Cursor 的产品界面、模型清单、可用功能和价格迭代很快，下文以官方 Rules、MCP、搜索与 CLI 文档核对机制；没有在本次审校对 Cursor 客户端逐项点击复验。旧截图与旧模型建议保留为历史语境，不作为当前购买或选型依据。
+
 ## 0. AI编程工具的历史与发展
 
-- 早期AI工具（TabNine、Kite）：仅能做局部补全，智能度有限。
+- 早期AI工具（TabNine、Kite）：以局部补全为主，上下文范围和工具能力与现在不同。
 - Copilot时代：引入大模型，支持多行、语义级代码生成，极大提升效率。（但因为大公司的平台和稳定的特性，该工具缺少更多野心，导致了cursor的诞生）
 - Cursor创新：多模型集成、全局代码库理解、规则驱动、自然语言编辑、MCP自动化，成为AI辅助编程的集大成者。
 - 未来趋势：AI将成为开发团队的"智能搭档"，推动协作、创新与知识沉淀。
@@ -30,7 +33,7 @@ cursor就是AI大模型时代的杀手级应用，一个专注编程领域的智
   - 自然语言编辑：用中文/英文描述需求，AI自动生成/修改代码。
   - 代码库索引：全局理解项目结构，支持跨文件、跨模块建议。
   - 多模型切换：按需选择GPT-4、Claude、Gemini等（构建于强大的LLM之上）。
-  - 隐私安全：本地隐私模式，SOC 2认证，代码不上传云端。
+  - 隐私边界：搜索索引可以构建在本地；这不等于完全离线。官方说明，本地搜索不会为建索引上传文件路径/代码、也不保存代码 Embedding，但 Agent 打开文件后，内容仍可能作为模型请求的一部分发送给所选模型提供方。隐私模式、零数据保留与可用模型受账号和提供方策略约束，需查看当时 Data Use 设置。
 - 高效工作流：
   - @file/@folder/@git等指令精准指定上下文。
   - Notepad记录方案与上下文，便于多轮对话和Agent模式切换。
@@ -74,12 +77,13 @@ function add(...args: number[]): number {
 #### 1.1.3 常见问题与技巧
 
 - **问题**：AI补全不准确怎么办？
-  - **解决**：手动修改后，AI会逐步学习你的风格。
+  - **解决**：把稳定规范写进规则和可检查的 lint/test，并缩小当前上下文；不要把几次手动修改当成会持久更新模型权重。Tab 可以适应当前编辑习惯，但跨会话表现不保证。
 - **技巧**：用"// TODO: "注释提示AI补全特定功能。
 
 ```typescript
 function multiply(a: number, b: number): number {
   // TODO: 实现乘法
+  throw new Error("TODO");
 }
 ```
 
@@ -113,13 +117,13 @@ AI优化后代码：
 ```typescript
 function findMax(arr: number[]): number | undefined {
   if (arr.length === 0) return undefined;
-  return Math.max(...arr);
+  return arr.reduce((max, value) => (value > max ? value : max), arr[0]);
 }
 ```
 
 > **解释**：
-> - 优化后代码更简洁，直接用`Math.max`。
-> - 增加了对空数组的处理，避免返回错误结果。
+> - 修正了原实现把 `max` 初始化为 0 导致全负数数组返回 0 的错误。
+> - 不使用 `Math.max(...arr)`，避免超大数组展开参数导致调用栈溢出；空数组仍显式返回 `undefined`。
 > - 返回类型更合理。
 
 #### 1.2.2 代码问题定位与修复示例
@@ -195,7 +199,7 @@ function getUserInfo(user: { name: string; age: number; email: string }): string
 - 规则是AI理解项目规范的"说明书"，建议在`.cursor/`下集中管理。
 - 编写建议：
   - 明确代码风格、命名约定、依赖库、接口规范等。
-  - 在 Cursor v0.49 及以上版本中，可直接在对话中输入 `/Generate Cursor Rules`，自动生成初版，人工补充细节。
+  - 截至 2026-12，官方文档列出的内置技能包含 `/create-rule`，可按作用域生成规则初稿；旧版的 `/Generate Cursor Rules` 属于历史写法。生成内容必须人工检查，不能把模型写出的规则直接当团队规范。
   - 借助其他工具：CursorFocus、PromptCoder
 - 示例（前端项目）：
   1. 组件命名采用大驼峰（PascalCase）。
@@ -273,11 +277,11 @@ export function UserProfile() {
 
 ## 3. Cursor 12条高效规则
 
-1. **设定明确规则**：预先设定5-10条明确的项目规则，让Cursor了解你的架构和限制。对于现有代码库，还可使用/generate rules自动生成规则。规则可写在.cursor/rules中，如规定技术栈、命名规范、风格约定等，可设为always（全局生效）或manual（手动触发）。例如，若项目要求使用ES6语法，禁止使用var，就需在规则中写明。
+1. **设定明确规则**：预先设定5-10条可检查的项目规则，让 Agent 了解架构和限制。现有代码库可用 `/create-rule` 生成初稿。项目规则位于 `.cursor/rules/*.mdc`，靠 `description`、`globs`、`alwaysApply` frontmatter 控制触发；Always、Agent Requested、Manual、Auto Attached 是四种应用方式。纯 `.md` 放在该目录不会被这套规则系统读取；若偏好普通 Markdown，可用 `AGENTS.md`。
 2. **精准Prompt**：Prompt要具体，像写需求文档一样列清楚技术栈、行为、约束等。明确目标、边界、输入输出，能减少反复沟通。比如，不要只说"写一个登录功能"，而应精准表述为"用React+TypeScript实现OAuth2.0登录组件，禁止使用任何第三方库，按钮需兼容暗黑模式"。
 3. **小步快跑，逐文件推进**：逐文件处理代码，以小而专注的模块为单位进行生成、测试和审查。一次只让Cursor处理一个文件，便于回滚和定位问题，避免全局失控。
 4. **先写测试**：采用测试驱动开发（TDD）模式，先编写测试用例并锁定，然后让Cursor生成代码，直到所有测试通过。例如使用Jest编写单元测试，若测试失败，将错误日志提供给AI让其修正，可解决AI"逻辑正确但功能错误"的问题。
-5. **人工审查**：始终要对AI的输出进行人工Review，手动修正出现问题的地方，然后把人工diff贴回Cursor，并用@fixed标记并说明原因，让Cursor学习你的风格，形成风格记忆。
+5. **人工审查**：始终审阅 diff，并运行类型检查、lint 和测试。把反复出现的问题写成具体规则或自动化检查（例如“金额用 Decimal，不用 float”）；不要依赖 `@fixed` 或聊天让模型持久“记住风格”，模型权重不会因一次编辑而改变。
 6. **精准聚焦**：善用@file、@folder、@git等命令，将Cursor的注意力限制在代码库的正确部分。例如，@src/components可限定修改范围为该组件目录，@git#main可用于对比分支差异，避免误改。
 7. **设计文档**：把设计文档、检查清单等放在.cursor/目录下，如架构图、流程图、接口文档等。更新代码时同步更新文档，让AI有全局视野，确保上下文连贯，有助于其更好地理解任务。
 8. **直接示范**：如果AI生成的代码有误，直接自己动手修改并编写正确代码。Cursor从编辑中学习的速度比从解释中更快。例如，若AI生成的排序算法低效，可直接重写并注释"优先使用快速排序而非冒泡排序"。
@@ -388,8 +392,7 @@ function validateEmail(email: string): boolean {
 
 **AI生成代码示例**：
 
-```typescript:src/components/RegisterForm.tsx
-import React from 'react';
+```tsx:src/components/RegisterForm.tsx
 import { useRegisterForm } from '../hooks/useRegisterForm';
 import { ErrorMessage } from './ErrorMessage';
 
@@ -420,7 +423,7 @@ export function RegisterForm() {
 ```
 
 ```typescript:src/hooks/useRegisterForm.ts
-import { useState } from 'react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
 
 function validateEmail(email: string): boolean {
   return /^[\w.-]+@[\w.-]+\.[a-zA-Z]{2,}$/.test(email);
@@ -430,11 +433,11 @@ export function useRegisterForm() {
   const [values, setValues] = useState({ username: '', email: '', password: '' });
   const [errors, setErrors] = useState<{ [k: string]: string }>({});
 
-  function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
-    setValues({ ...values, [e.target.name]: e.target.value });
+  function handleChange(e: ChangeEvent<HTMLInputElement>) {
+    setValues((previous) => ({ ...previous, [e.target.name]: e.target.value }));
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const newErrors: { [k: string]: string } = {};
     if (!values.username) newErrors.username = '用户名必填';
@@ -483,7 +486,7 @@ function add(...args: number[]): number {
   return args.reduce((sum, cur) => sum + cur, 0);
 }
 ```
-> **解释**：频繁人工审查和修正，AI会逐步学习你的偏好和项目风格。
+> **解释**：人工修正是验收手段，不会自动形成可靠记忆。若某类错误重复出现，应把它变成项目规则、测试或 lint 规则，才能在新会话中稳定生效。
 
 ### 3.4 上下文精准控制
 
@@ -500,29 +503,29 @@ function add(...args: number[]): number {
 ### 4.1 MCP 协议核心概念与价值
 
 #### 1. MCP 协议定义
-MCP（Model Context Protocol）是一套开放协议，用于标准化应用程序向大语言模型（LLM）提供上下文和工具的方式。它相当于 Cursor 的插件系统，通过标准化接口将 Cursor 与外部数据源、工具连接，扩展其能力。
+MCP（Model Context Protocol）是 Host 与外部 Server 交换上下文、工具和资源的协议；数据层用 JSON-RPC。Cursor 是 Host 客户端，不负责决定协议规范，也不是“插件系统”的同义词。工具调用通常要用户批准，模型只能提出调用，Server 才真正访问数据库或 API。**MCP 不等于多智能体协议，也不是自动沙箱。** 2026-12 的官方 Python SDK v2 入口是 `MCPServer`/`Client`；完整协议示例见 [001 的 MCP 一节](/posts/tech/ai/app-dev/001-api-function-call/)。
 
 #### 2. 核心优势
-- **无缝集成现有工具**：无需手动输入项目结构，直接连接数据库、Notion、GitHub 等系统
-- **跨语言兼容性**：MCP 服务器可使用任意语言开发（只需支持标准输出或 HTTP 端点）
-- **灵活部署模式**：支持本地（stdio）和远程（SSE）两种传输方式，适配不同协作场景
+- **可复用接入**：同一 Server 可被支持 MCP 的不同 Host 发现和调用，减少每个 IDE 单独写集成的成本。
+- **能力可发现**：客户端通过协议获取工具名称、说明、输入 Schema，不必把数据库 Schema 或 API 文档永久塞进系统提示。
+- **语言无关但须实现协议**：Server 可用多种语言编写，仅仅“打印到 stdout”或暴露一个 HTTP URL 并不等于实现了 MCP。
 
 ### 4.2 MCP 服务器部署最佳实践
 
 #### 1. 选择合适的传输模式
 
 - **本地 stdio 传输（适合个人开发）**
-  - 由 Cursor 自动管理，通过标准输出通信，仅本地可用
-  - 适用场景：本地数据库查询、代码分析工具
+  - Cursor 启动子进程，经 stdin/stdout 传 JSON-RPC；stdout 必须只输出协议消息，日志写 stderr，否则协议流会被污染。
+  - 适用场景：本地文件、代码分析、开发数据库。能读本机文件不代表权限自动受控，仍按最小权限运行。
 
-- **远程 SSE 传输（适合团队协作）**
-  - 需手动管理服务，通过网络通信，可跨设备共享
-  - 适用场景：共享 API 服务、团队协作工具
+- **远程 Streamable HTTP（优先）与旧 SSE**
+  - 截至 2026-12 Cursor 官方列出 stdio、SSE、Streamable HTTP 三种传输；远程新服务优先单端点 `/mcp` 的 Streamable HTTP，SSE 为旧端点兼容路线。
+  - 远程共享需要 TLS、鉴权、租户配额、审计和最小权限；不要为了团队共享就把带写权限的数据库直连服务裸露在公网。
 
 #### 2. 配置示例与步骤
 
 - **本地 Node.js MCP 服务器配置**
-  1. 在项目根目录创建 `.cursor/mcp.json`
+  1. 在项目根目录创建 `.cursor/mcp.json`。把连接串放在已加入 `.gitignore` 的 `.cursor/mcp-db.env`，不要写进项目 JSON。
   2. 写入以下配置：
 
      ```json
@@ -531,37 +534,31 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
          "database-connector": {
            "command": "node",
            "args": ["scripts/mcp-db.js"],
-           "env": {
-             "DB_CONNECTION_STRING": "your-db-connection-string"
-           }
+            "envFile": ".cursor/mcp-db.env"
          }
        }
      }
      ```
-  3. 运行 `cursor sync mcp` 加载配置
+  3. 在编辑器的 Customize → MCP 页面确认服务器已启用；CLI 用户可运行 `agent mcp list` 查看状态、`agent mcp enable database-connector` 加入本地批准列表。旧稿的 `cursor sync mcp` 不是现行官方命令。
 
-  > **结果**：Cursor 自动启动本地 Node.js 服务，可直接调用数据库查询工具。
+  > **验收**：先用只读账号查询 `SELECT 1`，再确认越权表不可读、写语句失败。若连接器是自写 Flask 接口，需要改为真正的 MCP SDK，不能只把 REST 路由改名。
 
-- **远程 SSE 服务器配置**
-  1. 部署 SSE 服务（如 Python Flask）并暴露 `/sse` 端点
-  2. 在全局配置 `~/.cursor/mcp.json` 中添加：
+- **远程 Streamable HTTP 服务器配置**
+  1. 部署实现 MCP、支持 Streamable HTTP 和认证的服务，以 `/mcp` 暴露。
+  2. 在用户级 `~/.cursor/mcp.json` 中添加。OAuth 由 Cursor 的登录流程处理时，不在文件里写 token；静态 token 只放本机、限制文件权限并准备轮换。
 
      ```json
      {
        "mcpServers": {
          "remote-api": {
-           "type": "sse",
-           "url": "http://your-server.com:8000/sse",
-           "auth": {
-             "bearerToken": "your-api-token"
-           }
+            "url": "https://mcp.example.com/mcp"
          }
        }
      }
      ```
-  3. 在 Cursor 中重启 MCP 服务
+  3. 在 Customize → MCP 完成 OAuth 登录或检查连接；CLI 同样可用 `agent mcp list`。旧稿中的 `auth.bearerToken`、`compression`、`syncInterval` 字段并非可依赖的官方配置项。
 
-  > **结果**：Cursor 连接远程服务，团队成员可共享使用 API 工具。
+  > **验收**：分别测试 token 缺失、过期、无权限工具、上游超时和重复调用；失败不能显示成成功。远程 Server 的授权、日志和限流在服务端实现，不能靠 Cursor 配置文件保证。
 
 ### 4.3 MCP 工具在开发中的实战应用
 
@@ -593,9 +590,9 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
      ```plaintext
      创建一个名为 "feat/add-user-authentication" 的分支，并生成 PR，标题为"添加用户认证功能"，描述中包含登录、注册接口的变更
      ```
-  3. 启用自动运行模式（Yolo 模式）
+  3. 优先让 Agent 只准备分支名、变更摘要和 PR 草稿，由开发者检查 diff 后手动推送。若要自动执行工具，应限权到目标仓库、限制分支并关闭强制推送；不要对拥有生产写权限的 token 开放无审批执行。
 
-  > **结果**：
+  > **成功时预期结果**（取决于 token 权限与仓库保护；本次未执行）：
   > - 自动创建分支并推送代码
   > - 生成包含详细变更说明的 PR
   > - PR 描述示例：
@@ -623,7 +620,7 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
   > - 生成符合规范的 React 组件代码
   > - 组件示例：
 
-     ```jsx
+     ```tsx
      import React, { useState } from 'react';
      import { Button, Card, Avatar } from 'antd';
      import { SettingOutlined, LogoutOutlined } from '@ant-design/icons';
@@ -748,23 +745,8 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
   }
   ```
 
-- **优化网络传输**
-  针对 SSE 服务器：
-  - 启用 Gzip 压缩
-  - 调整同步间隔（如 500ms）
-
-  ```json
-  {
-    "mcpServers": {
-      "remote-server": {
-        "type": "sse",
-        "url": "http://your-server.com/sse",
-        "compression": "gzip",
-        "syncInterval": 500
-      }
-    }
-  }
-  ```
+- **工具过滤与上下文预算**
+  Cursor 的 MCP 清单不是完整安全策略。选择少量与当前任务相关的 Server，在 Server 端只注册必要工具；记录每个 Server 返回的工具数和 Schema 大小，观察上下文占用、选择错误率和延迟。旧稿的 `FILTER_TOOLS` 环境变量、`compression: "gzip"`、`syncInterval: 500` 只是自写 Server 才可能识别的自定义字段，不能写成通用 Cursor 配置。
 
 ### 4.5 安全与权限管理
 
@@ -772,19 +754,16 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
 
 - 避免在配置文件中硬编码 API 密钥
 - 使用环境变量管理认证信息
-- 在项目 `.gitignore` 中添加 `.cursor/mcp.json`
+- 在项目 `.gitignore` 中添加 `.cursor/mcp-db.env` 等密钥文件；没有密钥的服务器清单可以版本控制，含静态 token 的用户级配置不要提交。
 
-  配置示例：
+  本地配置示例（环境文件内容的键名由 Server 代码约定，本示例不写真实值）：
   ```json
   {
     "mcpServers": {
       "secure-api": {
         "command": "python",
         "args": ["scripts/secure-mcp.py"],
-        "env": {
-          "API_KEY": "${MY_API_KEY}", // 从系统环境变量读取
-          "OAUTH_TOKEN": "${OAUTH_TOKEN}"
-        }
+        "envFile": ".cursor/mcp-db.env"
       }
     }
   }
@@ -806,7 +785,7 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
 
   解决方案：
   1. 检查 `mcp.json` 配置格式
-  2. 使用 `cursor mcp status` 查看服务运行状态
+  2. 在 Customize → MCP 查看状态，或用 `agent mcp list` / `agent mcp list-tools <identifier>` 检查服务器与工具；旧稿的 `cursor mcp status` 不是现行官方命令。
   3. 重新生成并配置 API 密钥
 
 #### 2. 多工具冲突
@@ -814,17 +793,13 @@ MCP（Model Context Protocol）是一套开放协议，用于标准化应用程�
 - 现象：Cursor 无法正确选择工具
 
   解决方案：
-  - 在配置中为工具添加唯一标识
-  - 使用 `@tool` 命令指定调用特定工具
-  - 减少同时启用的工具数量（不超过 40 个）
+   - 在 Server 中保证工具名唯一，说明中写清“何时用、何时不用”，不要只靠模型猜。
+   - 在提示里明确指定要调用的工具名和成功标准；减少同时启用的无关 Server。
+   - 不设没有来源的“最多 40 个”门槛，按实际上下文占用和工具选择评测决定启用范围。
 
 ### 4.7 实践结果与效率提升
 
-通过合理应用 MCP 协议，开发团队可实现：
-- **效率提升**：重复任务自动化，开发效率提升 30%+
-- **错误减少**：标准化工具调用减少人为错误
-- **知识沉淀**：常用工具链可复用，形成团队专属插件库
-- **协作增强**：跨设备、跨团队的实时上下文共享
+通过合理应用 MCP，团队可以复用工具接入、统一审计字段并减少重复开发；净收益要通过任务完成时间、审批等待、错误率与维护成本测量。旧稿“效率提升 30%+”没有受控实验支撑，不能当作承诺；工具统一也不会自动消除数据权限和间接提示注入风险。
 
 
 ## 5. Cursor编写吃豆人小游戏详细示例
@@ -856,7 +831,7 @@ src/
     ghost.svg
 ```
 
-`.cursor/rules.json`（参考上文）
+`.cursor/rules/nextjs.mdc` 等 `.mdc` 规则文件（参考上文）；不存在可依赖的 `.cursor/rules.json` 规则入口。
 
 ### 5.2 用Prompt生成基础组件
 
@@ -920,8 +895,7 @@ export function usePlayerMove(initial: [number, number]) {
 
 ### 5.4 组件集成与交互
 
-```typescript:src/components/PacmanGame.tsx
-import React from 'react';
+```tsx:src/components/PacmanGame.tsx
 import { Map } from './Map';
 import { usePlayerMove } from '../hooks/usePlayerMove';
 
@@ -945,8 +919,11 @@ export function PacmanGame() {
 
 ### 5.5 扩展：添加豆子与怪物
 
-```typescript:src/components/Map.tsx
-// ... 现有代码 ...
+```tsx:src/components/Map.tsx
+import React from 'react';
+const SIZE = 10;
+
+// 扩展版：替换前文同名 Map 组件；豆子与怪物都是示例坐标。
 export function Map({ playerPosition, beans = [], ghosts = [] }: {
   playerPosition: [number, number],
   beans?: [number, number][],
@@ -993,4 +970,16 @@ Cursor代表了AI编程工具的最新进化方向。通过规则驱动、上下
 
 ---
 
-> **温馨提示**：本教程所有代码示例均可直接在Cursor中实践，遇到问题可用自然语言向AI提问，享受AI驱动的高效开发体验！
+> **实测边界**：这些片段是用于讲解协作流程的 TypeScript/React 示例，不是完整吃豆人游戏，也没有在本次审校中启动 Cursor 或浏览器逐段运行。复制到项目时仍需配置 TypeScript/JSX 工具链、安装依赖并运行类型检查；涉及真实 MCP 服务器时先验证工具与授权。把“生成代码”变成“通过测试且人工审阅的 diff”，才是使用 AI 编程工具的完成标准。
+
+---
+
+截至 2026-12 核对来源：
+
+- [Cursor Docs — Rules](https://cursor.com/docs/rules)：`.cursor/rules/*.mdc`、frontmatter、四种应用方式与替代的 `AGENTS.md`。
+- [Cursor Docs — MCP](https://cursor.com/docs/mcp)：三种传输、stdio/远程配置、OAuth、工具审批；文中旧命令与自定义字段已按此纠正。
+- [Cursor Docs — Search](https://cursor.com/docs/agent/tools/search)：Instant Grep 本地搜索与“打开文件仍可能进入模型请求”的边界。
+- [Cursor Docs — CLI reference: MCP](https://cursor.com/docs/cli/reference/parameters)：`agent mcp list/list-tools/enable/login`。
+- [Cursor Docs — Agent Skills](https://cursor.com/docs/skills)：`/create-rule` 等内置技能。
+
+[返回系列目录](/posts/tech/ai/app-dev/start/) · [上一篇：Prompt 提示词](/posts/tech/ai/app-dev/002-prompt/) · [下一篇：Cursor 数据可视化与洞察实战](/posts/tech/ai/app-dev/004-cursor-learn/)

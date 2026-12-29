@@ -1,6 +1,7 @@
 ---
 title: "如何快速实现一个小型数据库"
 date: 2025-06-12T16:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -23,6 +24,8 @@ ACID 是数据库事务的四个基本特性，是确保数据一致性和可靠
 - 持久性（Durability）：事务提交后，其结果永久保存在数据库中，即使系统崩溃也不会丢失
 
 我们来一步一步实现
+
+> **审校说明（截至 2026-12）**：下面 1.0–3.0 是保留的教学演进稿，不是可直接用于生产的 ACID 数据库。1.0 的 map 与 HTTP 示例缺少鉴权、请求限制、嵌套值拷贝和持久化；2.0 的 `Update` 在校验过程中直接改 `existingRow`，后续列失败会留下部分更新，`Select` 只做浅拷贝，`float64 -> int` 会静默截断；3.0 的 `txMu` 只串行化事务，若与 `GetTable` 返回的 `Table` 方法混用会绕过锁，提交替换 `Rows` 也可能与这些读写发生竞态；它没有磁盘持久性，也不能自动保证任意业务不变量。文末“数据库 4.0”给出修正后的串行化实现与 WAL/恢复边界，优先以那一版理解并发与事务。
 
 ### 数据库1.0
 
@@ -1131,7 +1134,7 @@ func main() {
 
 #### 实现逻辑
 
-在之前的内存数据库基础上，我们通过引入事务机制，实现ACID特性中的原子性、一致性和隔离性。持久性对于内存数据库来说，意味着提交后数据在内存中稳定存在。
+在之前的内存数据库基础上，原稿尝试通过事务机制演示原子性、一致性和隔离性。这里必须区分：**内存中的原子性只能保证进程不崩溃时的事务边界**；进程崩溃或电源丢失后数据全部消失，不能称为 ACID 的持久性（Durability）。此外，原稿 3.0 的事务锁没有覆盖 `GetTable` 暴露出的非事务 CRUD，混用时既不满足串行化隔离，也存在数据竞态；文末修订版修正了这个设计问题。
 
 **核心思想：**
 
@@ -1159,11 +1162,11 @@ func main() {
     *   **主键约束**：强制要求每个表必须且只能有一个主键，并通过主键来唯一标识和操作每一行数据。
     *   **数据类型校验**：在数据插入和更新时，增加了对输入数据与表结构中定义列类型是否匹配的初步校验，增强了数据一致性。
 
-3.  **数据库 3.0：基于深拷贝的事务实现**
-    *   **ACID 特性初步实现**：主要聚焦于原子性 (Atomicity)、一致性 (Consistency) 和隔离性 (Isolation)。持久性 (Durability) 在内存数据库中意味着提交后数据在程序运行时稳定存在。
+3.  **数据库 3.0：基于深拷贝的事务演示（非完整 ACID）**
+    *   **仅演示 A/C/I 的有限部分**：在单进程内，通过块拷贝沙盒演示失败回滚和串行化思路；原子性、应用不变量与隔离性只有在所有访问都经由协调器、且不混用被暴露的内部表对象时才成立。持久性（Durability）没有实现：进程退出/崩溃后内存数据消失，提交只代表当前进程内存状态。文末 4.0 修正了锁范围和提交竞态。
     *   **全局事务锁 (`sync.Mutex`)**：通过 `txMu` 确保在任何给定时间只有一个事务能够修改数据库状态。这实现了一种最简单的隔离级别——串行化 (Serializable)，避免了并发冲突。
     *   **事务沙盒 (`tempTables`)**：这是事务隔离的核心。当一个事务开始时 (`Begin()`)，它会对其将要操作的所有表进行深拷贝，创建一个独立的私有工作空间。所有在事务中的 CRUD 操作都在这个沙盒上进行，不会影响主数据库的实际数据。
-    *   **原子提交 (`Commit()`)**：当事务成功提交时，沙盒中的所有修改会作为一个整体原子性地应用（替换）到主数据库中对应的表数据。如果在此过程中发生任何错误，则整个事务不会被提交，保证了原子性。
+   *   **原子提交 (`Commit()`)**：原稿在 `txMu` 下把沙盒的整张 `Rows` map 替换到主数据库；如果所有访问都经由事务 API，这能表示“对内一次生效”的提交点，但替换指针本身不是磁盘原子提交，且混用 `Table` 方法会产生竞态。Commit 返回成功也不能证明崩溃后数据仍在；要保证数据库提交的持久原子性，必须有 WAL、刷盘、恢复和错误处理。
     *   **原子回滚 (`Rollback()`)**：如果事务失败或被显式回滚，事务沙盒将被直接丢弃，主数据库的数据保持原样，未受影响，保证了原子性和一致性。
 
 ### 扩充到 MySQL 类似设计
@@ -1204,3 +1207,431 @@ func main() {
     *   连接池管理、认证和授权机制。
 
 将一个简易的内存数据库扩展到生产级水平是一个庞大而复杂的工程，需要深入理解数据库原理的各个方面。
+
+## 数据库 4.0（审校修订版）
+
+下面的 `minidb` 修正了 2.0/3.0 最关键的原子更新与锁范围问题，目标不是做一个小 MySQL，而是给出一个**可测试、事务语义明确**的内存串行化数据库核心。它用一把数据库级互斥锁覆盖事务整个生命周期：事务开始时复制整库到私有快照，提交时在持有同一把锁的情况下替换 `DB.tables` 指针，回滚丢弃快照并解锁。因为所有读取和写入都走同一把锁，且不再暴露可绕过锁的 `Table` 指针，不存在原稿“事务与 `Table.Update` 混用导致丢更新/数据竞争”的路径。
+
+明确边界：
+
+- 支持单进程内的原子提交、回滚、串行化隔离和基础类型/主键校验；不包含 SQL 解析、外键、唯一二级索引、范围查询、并发多事务并行读（MVCC）或磁盘持久化。
+- `Begin` 到 `Commit/Rollback` 之间持有全局锁并复制全库，长事务会阻塞所有操作，成本为 O(全库大小)；它适合讲解正确性，不适合高并发或大数据量。
+- `Row` 的值只允许 `string/int64/float64/bool/time.Time` 等受支持标量；插入/更新时全部校验后才替换行，`Get` 返回副本。值类型限制是深拷贝正确性的前提，若要支持 map/slice/自定义对象，必须实现真正的递归深拷贝或改成不可变编码。
+
+```go
+package minidb
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+)
+
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("primary key conflict")
+	ErrTxDone   = errors.New("transaction already finished")
+)
+
+type Column struct {
+	Name       string
+	Type       string // string, int64, float64, bool, time.Time
+	PrimaryKey bool
+}
+
+type Row map[string]any
+
+type table struct {
+	columns []Column
+	pk      string
+	rows    map[string]Row
+}
+
+type DB struct {
+	mu     sync.Mutex // 保护所有表与所有操作；事务生命周期内由 Tx 持有
+	tables map[string]*table
+}
+
+type Tx struct {
+	db     *DB
+	tables map[string]*table
+	done   bool
+}
+
+func New() *DB {
+	return &DB{tables: make(map[string]*table)}
+}
+
+func supportedType(t string) bool {
+	switch t {
+	case "string", "int64", "float64", "bool", "time.Time":
+		return true
+	default:
+		return false
+	}
+}
+
+// CreateTable 只能在 DB 上执行；事务内改 schema 不在本教学实现范围内。
+func (db *DB) CreateTable(name string, columns []Column) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if name == "" {
+		return errors.New("table name is required")
+	}
+	if _, exists := db.tables[name]; exists {
+		return fmt.Errorf("table %q already exists", name)
+	}
+	if len(columns) == 0 {
+		return errors.New("at least one column is required")
+	}
+
+	seen := make(map[string]bool, len(columns))
+	cols := make([]Column, 0, len(columns))
+	pk := ""
+	for _, c := range columns {
+		if c.Name == "" || seen[c.Name] {
+			return fmt.Errorf("invalid or duplicate column %q", c.Name)
+		}
+		if !supportedType(c.Type) {
+			return fmt.Errorf("unsupported type %q", c.Type)
+		}
+		if c.PrimaryKey {
+			if pk != "" {
+				return errors.New("only one primary key column is supported")
+			}
+			if c.Type != "string" {
+				return errors.New("primary key must be string in this example")
+			}
+			pk = c.Name
+		}
+		seen[c.Name] = true
+		cols = append(cols, c)
+	}
+	if pk == "" {
+		return errors.New("a primary key column is required")
+	}
+	db.tables[name] = &table{columns: cols, pk: pk, rows: make(map[string]Row)}
+	return nil
+}
+
+func cloneRow(r Row) Row {
+	out := make(Row, len(r))
+	for k, v := range r {
+		out[k] = v // 值限定为不可变标量，故一层复制足够
+	}
+	return out
+}
+
+func cloneTable(t *table) *table {
+	out := &table{
+		columns: append([]Column(nil), t.columns...),
+		pk:      t.pk,
+		rows:    make(map[string]Row, len(t.rows)),
+	}
+	for key, row := range t.rows {
+		out.rows[key] = cloneRow(row)
+	}
+	return out
+}
+
+func cloneTables(src map[string]*table) map[string]*table {
+	out := make(map[string]*table, len(src))
+	for name, t := range src {
+		out[name] = cloneTable(t)
+	}
+	return out
+}
+
+func normalize(c Column, v any) (any, error) {
+	switch c.Type {
+	case "string":
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("column %q: want string, got %T", c.Name, v)
+		}
+		if c.PrimaryKey && s == "" {
+			return nil, errors.New("primary key must not be empty")
+		}
+		return s, nil
+	case "int64":
+		n, ok := v.(int64)
+		if !ok {
+			return nil, fmt.Errorf("column %q: want int64, got %T", c.Name, v)
+		}
+		return n, nil
+	case "float64":
+		f, ok := v.(float64)
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("column %q: want finite float64", c.Name)
+		}
+		return f, nil
+	case "bool":
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("column %q: want bool, got %T", c.Name, v)
+		}
+		return b, nil
+	case "time.Time":
+		tm, ok := v.(time.Time)
+		if !ok {
+			return nil, fmt.Errorf("column %q: want time.Time, got %T", c.Name, v)
+		}
+		return tm, nil
+	default:
+		return nil, fmt.Errorf("unsupported type %q", c.Type)
+	}
+}
+
+func (t *table) column(name string) (Column, bool) {
+	for _, c := range t.columns {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return Column{}, false
+}
+
+func buildRow(t *table, data map[string]any) (Row, string, error) {
+	if len(data) != len(t.columns) {
+		return nil, "", fmt.Errorf("want exactly %d columns, got %d", len(t.columns), len(data))
+	}
+	row := make(Row, len(t.columns))
+	key := ""
+	for _, c := range t.columns {
+		v, ok := data[c.Name]
+		if !ok {
+			return nil, "", fmt.Errorf("missing column %q", c.Name)
+		}
+		nv, err := normalize(c, v)
+		if err != nil {
+			return nil, "", err
+		}
+		row[c.Name] = nv
+		if c.PrimaryKey {
+			key = nv.(string)
+		}
+	}
+	return row, key, nil
+}
+
+func get(tables map[string]*table, tableName, key string) (Row, error) {
+	t, ok := tables[tableName]
+	if !ok {
+		return nil, fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	row, ok := t.rows[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, key)
+	}
+	return cloneRow(row), nil
+}
+
+func insert(tables map[string]*table, tableName string, data map[string]any) (Row, error) {
+	t, ok := tables[tableName]
+	if !ok {
+		return nil, fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	row, key, err := buildRow(t, data)
+	if err != nil {
+		return nil, err
+	}
+	if _, exists := t.rows[key]; exists {
+		return nil, fmt.Errorf("%w: %q", ErrConflict, key)
+	}
+	t.rows[key] = row // 所有校验通过后才改变状态
+	return cloneRow(row), nil
+}
+
+func update(tables map[string]*table, tableName, key string, patch map[string]any) (Row, error) {
+	t, ok := tables[tableName]
+	if !ok {
+		return nil, fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	old, ok := t.rows[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, key)
+	}
+	if len(patch) == 0 {
+		return nil, errors.New("empty update")
+	}
+	next := cloneRow(old)
+	for name, v := range patch {
+		c, exists := t.column(name)
+		if !exists {
+			return nil, fmt.Errorf("unknown column %q", name)
+		}
+		if c.PrimaryKey {
+			return nil, errors.New("primary key cannot be updated")
+		}
+		nv, err := normalize(c, v)
+		if err != nil {
+			return nil, err
+		}
+		next[name] = nv
+	}
+	t.rows[key] = next // 全部验证成功后才替换整行，失败时旧行未被修改
+	return cloneRow(next), nil
+}
+
+func remove(tables map[string]*table, tableName, key string) error {
+	t, ok := tables[tableName]
+	if !ok {
+		return fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	if _, ok := t.rows[key]; !ok {
+		return fmt.Errorf("%w: %q", ErrNotFound, key)
+	}
+	delete(t.rows, key)
+	return nil
+}
+
+// 非事务 CRUD：每次操作自动提交，但与其他操作/事务仍由 DB.mu 串行化。
+func (db *DB) Insert(table string, data map[string]any) (Row, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return insert(db.tables, table, data)
+}
+
+func (db *DB) Get(table, key string) (Row, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return get(db.tables, table, key)
+}
+
+func (db *DB) Update(table, key string, patch map[string]any) (Row, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return update(db.tables, table, key, patch)
+}
+
+func (db *DB) Delete(table, key string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return remove(db.tables, table, key)
+}
+
+// Begin 获取数据库级锁并创建数据库快照；调用方必须 Commit 或 Rollback。
+// 事务持有锁期间，其他 DB/Tx 操作都会阻塞。
+func (db *DB) Begin() *Tx {
+	db.mu.Lock()
+	return &Tx{db: db, tables: cloneTables(db.tables)}
+}
+
+func (tx *Tx) Insert(table string, data map[string]any) (Row, error) {
+	if tx.done {
+		return nil, ErrTxDone
+	}
+	return insert(tx.tables, table, data)
+}
+
+func (tx *Tx) Get(table, key string) (Row, error) {
+	if tx.done {
+		return nil, ErrTxDone
+	}
+	return get(tx.tables, table, key)
+}
+
+func (tx *Tx) Update(table, key string, patch map[string]any) (Row, error) {
+	if tx.done {
+		return nil, ErrTxDone
+	}
+	return update(tx.tables, table, key, patch)
+}
+
+func (tx *Tx) Delete(table, key string) error {
+	if tx.done {
+		return ErrTxDone
+	}
+	return remove(tx.tables, table, key)
+}
+
+// Commit 在仍持有数据库锁时替换目录指针，然后解锁。
+// 它保证的是进程内一次性可见；没有 WAL/fsync，不能保证崩溃持久性。
+func (tx *Tx) Commit() error {
+	if tx.done {
+		return ErrTxDone
+	}
+	tx.done = true
+	tx.db.tables = tx.tables
+	tx.tables = nil
+	tx.db.mu.Unlock()
+	return nil
+}
+
+func (tx *Tx) Rollback() error {
+	if tx.done {
+		return ErrTxDone
+	}
+	tx.done = true
+	tx.tables = nil
+	tx.db.mu.Unlock()
+	return nil
+}
+
+// WithTx 封装显式事务；fn 内不要自行调用 Commit/Rollback。
+// 返回错误或 panic 时都会回滚并释放锁，panic 会继续向调用方传播。
+func (db *DB) WithTx(fn func(tx *Tx) error) error {
+	tx := db.Begin()
+	defer func() {
+		if p := recover(); p != nil {
+			_ = tx.Rollback()
+			panic(p)
+		}
+	}()
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+```
+
+这段实现的正确性依赖几个不变量，改代码时要一并保留：
+
+1. **锁范围覆盖全部访问**：`table` 不导出、不返回给调用方长期持有；所有 DB 方法和 Tx 方法都只在持有数据库锁（或作为持锁 Tx 的执行者）时访问 `rows`。事务不能在 `Commit/Rollback` 后再使用；`Tx` 也不应被多个 goroutine 并发调用（外部锁已阻止其他事务进入，但同一 Tx 内并发写 map 仍不安全）。
+2. **语句级与事务级原子性**：Insert 在校验完全部列、确认主键不冲突后才写入；Update 在副本上校验全部 patch，再一次性替换整行；事务级只有 Commit 才发布整个快照。调用方返回错误后可继续在事务里查询旧状态；若决定回滚，数据库回到 Begin 时的版本。
+3. **隔离级别**：因为整个事务期间其他操作无法进入，实际效果是严格串行化（Serializable，且非 MVCC 的快照隔离）。代价是长事务阻塞所有读；实际数据库会用行锁、MVCC、意向锁和死锁检测提高并发，同时引入更复杂的隔离语义。这里“看到自己未提交的写”和“外部看不到未提交写”都成立。
+4. **一致性**：只强制了 schema 类型、主键非空/唯一、更新不能改主键；跨行/跨表业务约束（余额不能为负、外键、转账总额守恒）要由事务内业务逻辑检查。数据库不会自动把一个“先查余额再减款”的非原子流程变正确；并发已被串行化，但业务逻辑仍要校验。
+5. **持久性**：没有 `fsync`、磁盘日志或副本，Commit 后掉电仍丢全部数据。这就是为什么不能把原稿的“ACID 已实现”当作结论。
+
+### 从 4.0 走向可恢复存储：WAL 与崩溃恢复的最小知识
+
+真正把“提交”落到磁盘，通常需要在数据页之前写**预写日志（WAL）**。一个简化流程是：
+
+1. 事务修改先产生 WAL 记录（逻辑行变更或物理页变更都行），记录事务 ID、前像/后像、页号/槽位、LSN、校验和；改内存页时设置 pageLSN。
+2. 提交时写 COMMIT 记录并强制日志到稳定存储（`fsync`/组提交）。**Write-Ahead 规则**：一个脏数据页只能在其对应日志记录持久化之后才能落盘；页头记录 pageLSN，恢复时重放日志至少到该 LSN。
+3. Checkpoint 记录活跃事务、日志位置与脏页表，减少恢复时重放范围；checkpoint 不是“提交即可丢日志”，被检查点需要的最早日志必须保留。通常采用模糊检查点，让写入与事务并发，而不是全库停顿复制。
+4. 崩溃恢复用 WAL 做 **ANALYSIS → REDO → UNDO**（ARIES 风格，或 SQLite/PostgreSQL 等各自实现）：重放已提交与未完成事务的 redo，撤销未提交事务，写补偿日志（CLR）；恢复本身要幂等并处理恢复中再次崩溃。实现细节要与引擎的页格式、锁、checkpoint 协议一致。
+5. 处理日志/页损坏：校验和、撕裂页保护（如 doublewrite/全页写入）、日志归档与备份；提交成功还取决于是同步复制还是异步复制、quorum 确认和副本切换规则。主从复制既不是备份的同义词，也不能自动保证零数据丢失。
+6. 新文件/目录项还要考虑目录 `fsync`、原子重命名、预分配和空间回收；分布式或网络文件系统上的 fsync/rename 语义需单独验证。
+
+生产级数据库还要做缓冲池/page cache 替换、B+ 树索引与并发结构修改、行锁与意向锁、死锁检测、MVCC 版本链和垃圾回收、类型/表达式系统、SQL 解析与优化、统计信息、权限/审计、备份恢复、复制与故障切换。把小型内存演示扩展为这些组件中的任何一个，都需要单独的并发正确性论证与故障注入测试；不要因为“能保存 map”就低估数据库工程。
+
+### 8. 验证与测试矩阵（针对 4.0）
+
+以下测试面向 `minidb` 包，目标是验证语义而非性能；实际工程应放进 `go test` 并用 `go test -race` 反复运行：
+
+| 测试 | 操作 | 期望 |
+|---|---|---|
+| 回滚原子性 | Begin 后插入/更新，返回错误或 Rollback | 数据库无该插入/更新；锁已释放，后续 Begin 不阻塞 |
+| 更新全有或全无 | 更新 `{age: 31, unknown: 1}` 或第二个字段类型错误 | 返回错误，`age` 仍为原值；日志无部分写入 |
+| 提交可见性 | 事务内插入未提交行并查询，另一 goroutine 同时 Get | 事务内可见；外部阻塞到 Commit 后看到新值，Rollback 后仍不存在 |
+| 约束 | 空主键、重复主键、缺列、多列、NaN/Inf float、主键改值 | 返回错误且不修改状态；错误可用 `errors.Is` 兼容包装 |
+| 返回副本 | Get 后修改返回的 Row，再次 Get | 第二次 Get 不受调用方修改影响 |
+| 并发与锁 | 多个 goroutine 并发单行操作、Begin/Commit 与 WithTx | `-race` 无数据竞争；无丢更新；最终状态可由串行顺序解释 |
+| panic 回滚 | WithTx 回调 panic | panic 向外传播但锁释放、修改回滚；后续操作可继续 |
+
+**不要只验证 happy path**：并发/重试要从外部可观察的业务不变量断言（例如总量守恒、主键唯一），并手动检查代码是否在 Commit 前释放锁、是否在失败语句中直接 `panic`、是否返回内部 map。对“我加了锁所以安全”的说法，要检查锁保护的对象是否有别名逃逸；对“事务是 ACID”的说法，要逐项给出证据，尤其确认 D（持久性）是否真的存在。
+
+## 审校参考
+
+- [Go `sync.Mutex` 文档](https://pkg.go.dev/sync#Mutex)
+- [Go `database/sql` 事务文档](https://pkg.go.dev/database/sql#DB.Begin)
+- [SQLite：Write-Ahead Logging](https://www.sqlite.org/wal.html)
+- [SQLite：Atomic Commit In SQLite](https://www.sqlite.org/atomiccommit.html)
+- [PostgreSQL：Write-Ahead Logging (WAL)](https://www.postgresql.org/docs/current/wal.html)
+- [PostgreSQL：Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html)
+- [MySQL 8.4 Reference Manual：InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html)

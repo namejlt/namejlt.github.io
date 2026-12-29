@@ -1,6 +1,7 @@
 ---
 title: "AI Agent-deepseek-harness插件开发007 实战二：跨会话记忆插件memory-lite"
 date: 2026-10-19T11:30:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/Agent"]
@@ -10,6 +11,8 @@ tags: ["AI", "Agent", "DeepSeek Harness", "插件开发", "dsh", "记忆", "事�
 ## 概述
 
 第二个实战：`memory-lite`——跨会话记忆插件。对标社区热门插件 `flymysql/dsh-memory`（remember/recall/forget + 每轮提示注入）、`ICCuse/dsh-file-memory`（文件型工作记忆）、`Phant0Meow/dsh-memory-meow`（项目级记忆）。核心能力：
+
+> **基线（以本机 0.4.0-rc.2 安装文档核对，日期 2026-12-29）**：本插件是教程的**自写示例**，不是 DSH 随附包（安装树的 `@deepseek-ai/*` 全树检索 `memory-lite`、`memory_remember`、`memory_recall` 为 0 命中）。宿主 API 已按 `@deepseek-ai/dsh 0.4.0-rc.2` / `@deepseek-ai/cordis 4.3.0` 校正：`defineTool` 的对象 schema 需写 `additionalProperties`、`presentResult(args, result)` 第二参是 `ToolResult`；被动捕获依赖的 `session/event` 签名是 `(session, event)`（`dsh-session/src/index.ts` 的事件声明，实际发布方是 `dsh-session-store`），`user/message` 的 `event.data` 是 `UserMessage`（`dsh-session/src/types.ts:311`）；每轮注入改为已核实的 `ctx.systemPrompt.section()`（见 §五）。代码**本次未实际运行**，没有安装到任何 profile；社区插件对照信息沿用前稿，本次未联网复核。
 
 - **三个工具**：`memory_remember` / `memory_recall` / `memory_forget`，模型可主动存取；
 - **被动捕获**：监听会话事件，用户消息里出现「记住：xxx」时自动存档——即使模型忘了调用工具，记忆也不丢；
@@ -69,6 +72,9 @@ export interface Config {
   maxItems: number
   captureEnabled: boolean
   topK: number
+  /** 每轮提示注入（默认关）：开启后把最近若干条记忆作为系统提示段注入 */
+  injectPrompt: boolean
+  injectLimit: number
 }
 
 export const Config: Schema<Config> = Schema.object({
@@ -76,6 +82,8 @@ export const Config: Schema<Config> = Schema.object({
   maxItems: Schema.number().default(500).description('记忆条目上限，超出淘汰最旧'),
   captureEnabled: Schema.boolean().default(true).description('是否启用「记住：」被动捕获'),
   topK: Schema.number().default(5).description('recall 默认返回条数'),
+  injectPrompt: Schema.boolean().default(false).description('是否通过 systemPrompt.section 注入最近记忆'),
+  injectLimit: Schema.number().default(20).description('注入时最多带多少条记忆'),
 })
 
 interface Memory {
@@ -105,8 +113,12 @@ export class MemoryStore {
     let data: MemData = { version: 1, items: [] }
     try {
       data = JSON.parse(await readFile(file, 'utf8')) as MemData
-    } catch {
-      /* 首次使用 */
+      if (data.version !== 1 || !Array.isArray(data.items)) {
+        throw new Error(`记忆库格式不正确（version=${String((data as { version?: unknown }).version)}）`)
+      }
+    } catch (error) {
+      // 只有文件不存在才是首次使用；损坏的 JSON 若被当成空库，下一次 flush 会覆盖掉全部记忆。
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
     return new MemoryStore(data, file)
   }
@@ -190,11 +202,12 @@ export class MemoryStore {
   async flush(): Promise<void> {
     await mkdir(dirname(this.file), { recursive: true })
     const md = join(dirname(this.file), 'MEMORY.md')
-    const tmpJ = `${this.file}.${process.pid}.tmp`
-    await writeFile(tmpJ, JSON.stringify(this.data))
+    const suffix = `${process.pid}.${Math.random().toString(36).slice(2, 8)}`
+    const tmpJ = `${this.file}.${suffix}.tmp`
+    await writeFile(tmpJ, JSON.stringify(this.data), 'utf8')
     await rename(tmpJ, this.file)
-    const tmpM = `${md}.${process.pid}.tmp`
-    await writeFile(tmpM, this.toMarkdown())
+    const tmpM = `${md}.${suffix}.tmp`
+    await writeFile(tmpM, this.toMarkdown(), 'utf8')
     await rename(tmpM, md)
   }
 }
@@ -224,7 +237,7 @@ function terms(text: string): string[] {
 
 ```ts
 export const name = 'memory-lite'
-export const inject = ['tools']
+export const inject = ['tools', 'systemPrompt', 'sessions']
 
 export function apply(ctx: Context, config: Config) {
   const jsonFile = join(expandHome(config.dataDir), 'memories.json')
@@ -237,9 +250,39 @@ export function apply(ctx: Context, config: Config) {
       loading = MemoryStore.open(jsonFile).then((s) => {
         store = s
         return s
+      }).catch((error) => {
+        loading = null            // 记忆库损坏时允许修复后重试，别缓存永久失败
+        throw error
       })
     }
     return loading
+  }
+
+  // 写队列：把每次 flush 串行化，避免 agent 工具与被动捕获并发双写时竞态
+  let writing: Promise<void> = Promise.resolve()
+  function persist(s: MemoryStore): Promise<void> {
+    const task = writing.then(() => s.flush())
+    writing = task.catch(() => {})
+    return task
+  }
+
+  // 可选的每轮/每次组装注入（默认关）。ctx.systemPrompt.section 的注册随当前插件 fiber 自动释放：
+  // 装配时若文本变化，会把增量系统消息写入 Session；卸载后该段退役。见 §五。
+  if (config.injectPrompt) {
+    ctx.systemPrompt.section({
+      name: 'memory-lite:memories',
+      // 升序拼接：0 是 DEPLOYMENT_PERSONA_PREFIX，100 是 BEHAVIOR_PROGRESS_UPDATES；
+      // 放在 50 表示在部署 persona 前缀之后、行为指引之前（数值来自 system-prompt 的 SECTION_ORDERS）。
+      order: 50,
+      interpolate: false,       // 记忆是用户原文，别让 {{...}} 被提示词变量插值
+      replacement: '长期记忆（memory-lite）条目有更新，以下文本取代此前的同名段。',
+      text: () => {
+        if (!store) return ''   // 尚未加载（或首次组装早于首次工具调用）：本轮不注入；加载后下一轮再比较/写入
+        const items = store.list().slice(-Math.max(1, config.injectLimit))
+        if (!items.length) return ''
+        return ['# 长期记忆（memory-lite）', ...items.map((m) => `- (${m.category}) ${m.content}`)].join('\n')
+      },
+    })
   }
 
   /* ---------- memory_remember ---------- */
@@ -257,10 +300,11 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            saved: { type: 'boolean' },
-            id: { type: 'string' },
-            deduped: { type: 'boolean' },
+            saved: { type: 'boolean', required: true },
+            id: { type: 'string', required: true },
+            deduped: { type: 'boolean', required: true },
           },
         },
         render: (_args, value) => [
@@ -272,7 +316,7 @@ export function apply(ctx: Context, config: Config) {
         // 先查重再入库：若靠长度比较，淘汰旧条目时长度不变会误判为去重
         const deduped = s.list().some((m) => m.content === args.content.trim())
         const item = s.add(args.content, args.category ?? 'general', splitTags(args.tags), 'agent', config.maxItems)
-        await s.flush()
+        await persist(s)
         return { saved: true, id: item.id, deduped }
       },
     }),
@@ -292,25 +336,57 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            hits: { type: 'array' },
-            total: { type: 'number' },
+            hits: {
+              type: 'array',
+              required: true,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  memory: {
+                    type: 'object',
+                    required: true,
+                    additionalProperties: false,
+                    properties: {
+                      id: { type: 'string', required: true },
+                      content: { type: 'string', required: true },
+                      category: { type: 'string', required: true },
+                      tags: { type: 'array', required: true, items: { type: 'string' } },
+                      createdAt: { type: 'string', required: true },
+                      origin: { type: 'string', required: true, enum: ['agent', 'passive'] },
+                    },
+                  },
+                  score: { type: 'number', required: true },
+                },
+              },
+            },
+            total: { type: 'number', required: true },
           },
         },
         render: (_args, value) => [
           {
             type: 'text',
             text: value.hits.length
-              ? value.hits.map((h: any) => `[${h.score}] (${h.memory.category}) ${h.memory.content}`).join('\n')
+              ? value.hits.map((h) => `[${h.score}] (${h.memory.category}) ${h.memory.content}`).join('\n')
               : '没有相关记忆。',
           },
         ],
+        presentationMeta: (_args, value) => ({
+          hits: value.hits.map((h) => ({ score: h.score, category: h.memory.category, content: h.memory.content })),
+        }),
       },
-      presentResult: (args, value) => ({
-        card: 'search',
-        query: args.query,
-        hits: value.hits.map((h: any) => ({ title: h.memory.category, snippet: h.memory.content })),
-      }),
+      // 0.4.0：第二参是 ToolResult，额外数据从 result.meta（presentationMeta 的产物）取
+      presentResult: (_args, result) => {
+        const meta = result.meta as { hits: { score: number; category: string; content: string }[] } | undefined
+        if (!meta) return undefined
+        return {
+          card: 'generic',
+          title: `召回 ${meta.hits.length} 条记忆`,
+          content: [{ type: 'text', text: meta.hits.map((h) => `[${h.score}] (${h.category}) ${h.content}`).join('\n') }],
+        }
+      },
       async execute(args) {
         const s = await ready()
         const hits = s.search(args.query, args.topK ?? config.topK)
@@ -330,8 +406,9 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            removed: { type: 'boolean' },
+            removed: { type: 'boolean', required: true },
           },
         },
         render: (_args, value) => [
@@ -341,7 +418,7 @@ export function apply(ctx: Context, config: Config) {
       async execute(args) {
         const s = await ready()
         const removed = s.remove(args.id)
-        if (removed) await s.flush()
+        if (removed) await persist(s)
         return { removed }
       },
     }),
@@ -361,31 +438,39 @@ function splitTags(tags?: string): string[] {
 
 - `memory_forget` 的入参 id **来自 recall 的结构化字段**，不是从自然语言里解析——这正是第 005 篇「规范值」契约的落地；
 - 去重逻辑：相同内容刷新时间而非重复入库；
-- 每次写操作后 `flush()` 双写 JSON + MEMORY.md。
+- 每次写操作后经 `persist()` 串行调用 `flush()`，双写 JSON + MEMORY.md（JSON 是权威，MD 每轮回写重建）；两个文件各用带随机后缀的临时文件再 `rename`。
+- 三个工具的 `output.schema` 根对象都写了 `additionalProperties: false` 与 `required: true`；`hits` 的元素对象写全了 `memory`（含 `origin` 枚举）/`score`，`render` 不再用 `any`。`memory_recall.presentResult` 改为 `(args, result)`，数据来自 `output.presentationMeta` 的 `result.meta`。
 
 ## 四、被动捕获：监听 session/event
 
 被动捕获是记忆插件区别于普通存储工具的关键：**用户在对话里说「记住：xxx」，即使模型没有调用工具，也自动存档**。
 
-先纠正两个会导致"监听不到 / 读到错东西"的事实：
+先纠正两个会导致"监听不到 / 读到错东西"的事实（均按 0.4.0-rc.2 源码核对）：
 
-1. **`session/event` 的回调签名是 `(session, event)`**——第一个参数是 `Session` 对象，第二个才是事件。写成 `(event) => …` 会把 Session 当事件用，`event.type` 永远是 `undefined`（Cordis 的 `dispatch` 直接把 `[session, event]` 作为回调实参，见 `dsh-session/lib/index.js` 的发布点）。
-2. **用户消息的会话事件类型是 `user/message`**（surface 事件家族：`system/message`、`developer/message`、`user/message`、`assistant/message`、`tool/result`）。`turn/*`、`step/*`、`tool/call` 是**持久化会话事件类型，不是同名 Cordis 事件**——只能从 `session/event` 里按 `type` 过滤。
+1. **`session/event` 的回调签名是 `(session, event)`**——第一个参数是 `Session` 对象，第二个才是事件。写成 `(event) => …` 会把 Session 当事件用，`event.type` 永远是 `undefined`。声明原文见 `dsh-session/src/index.ts`：`'session/event'(this: Scoped<Session>, session: Session, event: SessionEvent): void`；运行时由 `dsh-session-store`（`session` 行）发布。同组还有 `session/created`、`session/disposed`、`session/flush(session)`。
+2. **用户消息的会话事件类型是 `user/message`**（surface 事件家族：`system/message`、`developer/message`、`user/message`、`assistant/message`、`tool/result`）。0.4.0 里 surface 事件在类型化事件与追加输入中都必须带 `surfaceOp`（追加或替换），`event.data` 仍是消息本身；读取方可以用 `isAppendSurfaceEvent(event)` 先判“追加式 surface 事件”。`turn/*`、`step/*`、`tool/call` 是**持久化会话事件类型，不是同名 Cordis 事件**——只能从 `session/event` 里按 `type` 过滤。
 
 ```ts
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session'
+
 // 在 apply() 内追加
 if (config.captureEnabled) {
   ctx.on('session/event', (session, event: any) => {
-    if (!isUserMessage(event)) return          // ← 先按 type 收窄，别解析所有事件
+    if (!isAppendSurfaceEvent(event)) return   // ← 0.4.0：先排除替换式 surface 事件与非 surface 事件
+    if (!isUserMessage(event)) return          // ← 再按 type 收窄到 user/message，别解析所有事件
     const text = extractText(event)
     if (!text) return
     const m = text.match(/(?:记住|remember)[:：]\s*(.{2,200})/i)
     if (!m) return
     void (async () => {
-      const s = await ready()
-      s.add(m[1].trim(), 'captured', [], 'passive', config.maxItems)
-      await s.flush()
-      console.log(`[memory-lite] captured: ${m[1].slice(0, 40)}`)
+      try {
+        const s = await ready()
+        s.add(m[1].trim(), 'captured', [], 'passive', config.maxItems)
+        await persist(s)                      // 走与工具相同的写队列
+        ctx.logger.info('[memory-lite] captured: %s', m[1].slice(0, 40))
+      } catch (error) {
+        ctx.logger.warn(error)               // 被动捕获失败不能变成 unhandled rejection，也不能弄崩会话
+      }
     })()
   })
 }
@@ -396,9 +481,10 @@ function isUserMessage(event: any): boolean {
 }
 
 /**
- * user/message 的 `event.data` 就是一条 MessageBase：
+ * user/message 的 `event.data` 是 UserMessage（dsh-session/src/types.ts:311 把 'user/message' 映射到 UserMessage）：
  *   { id: MessageId, role: 'user', content: readonly ContentBlock[], source: MessageSource }
- * ContentBlock 是联合：text / image / file / reasoning / tool-call / tool-addition / tool-removal；
+ * MessageBase 含 id/content/source，UserMessage 固定 role:'user'（dsh-llm/src/message.ts:164-189）。
+ * ContentBlockMap 是可声明合并扩展的联合：text / reasoning / image / file / tool-call / tool-addition / tool-removal；
  * 文本块形如 { type: 'text', text: string }。
  */
 function extractText(event: any): string | null {
@@ -414,7 +500,7 @@ function extractText(event: any): string | null {
 
 > 工程建议：第一次接入某个事件时，**先只打印不处理**——`ctx.on('session/event', (session, e) => console.dir(e, { depth: 4 }))`，跑一轮真实会话看清结构。注意打印的**第一个参数是 Session**，别把 `session` 当成载荷的一部分。
 
-还有两个相关事件值得知道：`session/flush`（持久化排空时机，适合做"落盘后同步镜像"）、`agent/inbox/*`（消息被领取/丢弃，适合做"未读"语义）。它们的签名同样以各自包的 README 为准。
+还有两组相关事件值得知道：`session/flush(session)`（持久化排空时机，返回 `Promise<void> | void`，声明见 `dsh-session/src/index.ts`）；`agent/inbox/inserted` / `agent/inbox/claimed` / `agent/inbox/discarded`（载荷 `{ agent, message, ... }`，`claimed` 还带 `turn`，声明见 `dsh-agent/src/runtime-types.ts:383-402`）。它们与业务数据的关系是：后者是进程内通知，对应到持久化日志里的是 `agent/inbox/spliced` 这类会话事件，别混为一谈。
 
 ## 五、注入扩展点：先打印，后处理
 
@@ -425,24 +511,47 @@ function extractText(event: any): string | null {
 | 每轮注入系统提示 | `futongxu9-maker/dsh-shared-memory` | MEMORY.md + USER.md 注入每个会话的 system prompt |
 | 工具驱动 + 面板浏览 | `flymysql/dsh-memory` | recall 工具 + 设置页条目浏览，模型按需查 |
 
-注入需要挂到提示组装的扩展点上，具体载荷随版本演进。推荐的学习路径：
+0.4.0 有两条**已验证**的注入路径。memory-lite 选择前者，由 `config.injectPrompt` 控制（默认 `false`）：
+
+### 5.1 系统提示段：`ctx.systemPrompt.section()`（本插件已实现）
+
+`@deepseek-ai/dsh-system-prompt` 提供 `ctx.systemPrompt` 注册表，`section(section)` 接收（`system-prompt/src/index.ts:64-105`）：
+
+- `name`：逻辑来源名，同名段以最近作用域为准、同作用域最后一个活跃注册胜出；
+- `order: number`：升序拼接，相同 order 再按名称的码元序。内置命名位置在 `SECTION_ORDERS`（`system-prompt/src/index.ts:192-228`：`HARNESS_IDENTITY: -1000`、`DEPLOYMENT_PERSONA_PREFIX: 0`、`BEHAVIOR_PROGRESS_UPDATES: 100`、工具段 1000–5000、部署 persona 后缀 10200 等）；本插件用 `order: 50`，即 persona 前缀之后、行为指引之前；
+- `text: string | ((context: AssembleContext) => string)`：静态文本或每次组装时调用的提供者（本插件用闭包读 `store`）；还可选 `interpolate`（默认 true，本插件设 `false` 防止记忆原文里的 `{{…}}` 被当作变量插值）、`replacement`（文本变化时的前置通知）、`retirement`（退役通知）、`complete`（独占整段系统提示，本插件不用）；
+- 注册归当前调用方插件 fiber 所有，随 memory-lite 卸载而释放；系统提示插件在每个拟议步骤之前组装，把变更作为增量 `system/message` 准入 Session（`dsh-system-prompt/README.zh.md`）。文本没变不会重复发送；卸载后若该 Session 见过此段，会收到退役通知。
+
+实际注册代码就是 §三开头 `apply()` 里的 `if (config.injectPrompt) { ctx.systemPrompt.section({...}) }`。三个失败边界要注意：
+
+1. `text` 提供者必须轻量、不能抛错（它会在每次组装时运行）；本插件在 `store` 尚未加载时返回空串；
+2. **懒加载与首次组装的时序**：`store` 只有首次工具调用/被动捕获时才加载。如果第一次组装早于加载，首轮不会有记忆注入；加载完成后的下一次组装文本变化，才会写入系统段。要求首轮就有记忆，可在 `apply` 里先 `await ready()` 再注册（代价：插件激活要等读盘，且损坏的索引会让激活失败，与 `apply` 保持薄的准则相权衡）；
+3. `injectPrompt: true` 时插件还依赖 `systemPrompt` 服务（`inject` 已声明它）；headless/acp/sdk 只要挂了 `dsh-system-prompt` 行（`dsh-base` 默认挂了）就满足。若把本插件放进没有该行的极小组合，插件会静默停在 PENDING，而不是报错。
+
+### 5.2 步前改写消息：`agent/pre-step` waterfall（备选，未在本插件默认启用）
+
+`agent/pre-step` 的 0.4.0 签名是（`dsh-agent/src/runtime-types.ts:416`）：`payload: { agent, messages: UserMessage[], turn, step, signal, modelSelection }`，`next: () => Promise<PreStepDecision>`；`PreStepDecision = { kind: 'reject' } | { kind: 'enter', messages: UserMessage[], startsRequestSeries?: true }`。所以“注入一条记忆上下文”可以这样写（示意，**本次未运行**）：
 
 ```ts
-// 第一步：只观察，确认事件存在与载荷形状
-ctx.on('agent/pre-step', (payload: any) => {
-  console.dir(payload, { depth: 3 })
-})
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
-// 第二步：确认形状后，再改成受控注入（示意）
-ctx.on('agent/pre-step', async (payload: any, next: any) => {
+ctx.on('agent/pre-step', async (payload, next) => {
+  const decision = await next()
+  if (decision.kind !== 'enter') return decision
   const s = await ready()
-  const brief = s.list().slice(-20).map((m) => `- (${m.category}) ${m.content}`).join('\n')
-  // 注入方式（改写 systemPrompt / 注入 message / waterfall 包装）以当前版本事件契约为准
-  return next()
+  const items = s.list().slice(-20)
+  if (!items.length) return decision
+  const note = createUserMessage({
+    content: [{ type: 'text', text: `[memory-lite]\n${items.map((m) => `- (${m.category}) ${m.content}`).join('\n')}` }],
+    source: { kind: 'user' },   // 也可按 dsh-llm 的可合并 MessageSourceMap 声明自己的 kind
+  })
+  return { ...decision, messages: [note, ...decision.messages] }
 })
 ```
 
-memory-lite 默认**不注入**：三个工具 + 被动捕获已经可用；注入作为可选项，等你看清自己版本的事件契约后再开。这比照着一个不确定的签名写死注入要工程化得多。
+与 5.1 的区别：这是把一条 `UserMessage` 放进**进入这一步的消息批次**，随该步写入 Session（可被后续历史、压缩看到），不是系统提示段；`next()` 必须调用（`agent/pre-step` 是 waterfall），并且要用返回的 `decision` 而不是忽略它。`agent.inject(userMessage)` 则是另一条路：把上下文排到**下一次** pre-step，空闲 agent 不会被唤醒（`dsh-agent/src/runtime-types.ts:299-314`）——在本步监听器里调用它通常赶不上本步。
+
+memory-lite 默认**不注入**：三个工具 + 被动捕获已经可用；需要主动注入时开 `injectPrompt`，走 5.1 的受控路径。旧稿那段 `ctx.on('agent/pre-step', async (payload: any, next: any) => { ... return next() })` 伪代码既丢了 `next()` 的返回值（`PreStepDecision`），也没有真正注入任何东西，已替换为上面两节可核对的写法。
 
 ## 六、运行验证剧本
 
@@ -454,6 +563,8 @@ memory-lite 默认**不注入**：三个工具 + 被动捕获已经可用；注�
         dataDir: '~/.dsh/memory-lite'
         maxItems: 500
         captureEnabled: true
+        injectPrompt: false      # 想每轮带最近记忆时改为 true（走 systemPrompt.section，见 §五）
+        injectLimit: 20
 ```
 
 **第一幕：主动记忆**
@@ -488,9 +599,10 @@ memory-lite 默认**不注入**：三个工具 + 被动捕获已经可用；注�
 // test/memory.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert'
+import { writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MemoryStore } from '../src/index.js'
+import { MemoryStore } from '../src/index.ts'
 
 async function makeStore() {
   return MemoryStore.open(join(tmpdir(), `mem-test-${Date.now()}.json`))
@@ -534,15 +646,33 @@ test('flush 双写且 Markdown 可读', async () => {
   assert.match(md, /发布走 canary/)
   assert.match(md, /`deploy`/)
 })
+
+test('损坏的 JSON 抛错而不是当作空库', async () => {
+  const file = join(tmpdir(), `mem-bad-${Date.now()}.json`)
+  await writeFile(file, '{ not json', 'utf8')
+  await assert.rejects(() => MemoryStore.open(file))
+})
 ```
+
+**运行注意**：与 006 相同，纯 Node 类型剥离不重写模块说明符，所以测试从 `.ts` 源导入要写 `'../src/index.ts'`；可用 `node --test test/memory.test.ts` 在 Node v24.22.3 上试跑（**本次未实际执行**）。`src/index.ts` 顶层会解析 `@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、`@deepseek-ai/dsh-tools` 的导入，跑单测前要把这些开发依赖装好。`makeStore()` 用 `Date.now()` 生成文件名，同一毫秒内并行创建的两个测试会撞文件名；要并发跑就再加一个随机后缀。**没有测试覆盖的部分**：`ctx.systemPrompt.section` 的注册/退役、`session/event` 的被动捕获、以及工具注册本身的 schema 校验——它们需要真实 DSH 运行时或 testkit，本次未联调，别把单测通过当作端到端可用。
+
+### 7.1 0.4.0 迁移核对清单（memory-lite）
+
+- [x] `output.schema` 三个根对象补 `additionalProperties: false` 与 `required: true`；`hits` 元素写全嵌套 `memory`/`score`。
+- [x] `presentResult` 改 `(args, result)`，从 `result.meta` 取 `presentationMeta` 的产物；不再返回不存在的 `{card:'search', query, hits}` 形状。
+- [x] `MemoryStore.open` 只在 `ENOENT` 时用空库；损坏 JSON 抛错，并新增回归测试。`flush()` 两个临时文件带随机后缀。
+- [x] 并发写入经 `persist()` 串行；被动捕获的异步块用 `try/catch` 兜底，失败只记日志。
+- [x] 调用 `ctx.on('session/event', (session, event) => …)` 前先用 `isAppendSurfaceEvent(event)` 再判 `user/message`；`inject` 声明加入 `sessions`（`ctx.sessions` 由 `dsh-session-store` 提供）。
+- [x] 去除“注入方式待定”的占位：实现 `ctx.systemPrompt.section()` 注入（`config.injectPrompt` 默认关），并给出 `agent/pre-step` 的已验证备选形状。
+- [ ] 未做：真实会话里验证“模型没有调用工具也能捕获”、`injectPrompt` 文本变化触发的系统消息增量、卸载后的退役通知——这些依赖运行中的 DSH，本次只核对了类型与文档。
 
 ## 八、与社区插件的对照
 
-| 插件 | 机制 | memory-lite 的取舍 |
+| 插件（前稿社区信息，本次未联网复核） | 机制 | memory-lite 的取舍 |
 |------|------|--------------------|
 | `flymysql/dsh-memory` | 三工具 + 每轮注入 + 设置页 | 工具一致；注入留作扩展点（默认关） |
 | `ICCuse/dsh-file-memory` | 会话笔记文件，抗上下文压缩 | 可扩展：recall 结果写入会话笔记 |
-| `futongxu9-maker/dsh-shared-memory` | MEMORY.md 注入系统提示 | MEMORY.md 已生成；注入待事件契约确认后开启 |
+| `futongxu9-maker/dsh-shared-memory` | MEMORY.md 注入系统提示 | memory-lite 已实现 `systemPrompt.section` 注入（默认关），形状见 §五 |
 | `modusensus/dsh-mneme` | SQLite + Markdown 镜像 + 后台巩固 | 存储可换 SQLite；巩固可作后台任务（第 009 篇） |
 | `Phant0Meow/dsh-memory-meow` | PROJECT.md 快照注入首条消息 | 按项目分文件即可：dataDir 指向项目目录 |
 
@@ -558,16 +688,16 @@ test('flush 双写且 Markdown 可读', async () => {
 
 1. 给 `memory_recall` 增加 `category` 过滤参数，并更新测试；
 2. 实现 `memory_list(category?)` 工具，返回全部条目（带分页参数 `offset/limit`）；
-3. 把 `isUserMessage` / `extractText` 收窄：先按第四节的「只打印」方案跑一轮真实会话，根据载荷形状重写为精确判断（记得打印的是 `(session, event)` 两个参数）；
+3. 把被动捕获的 `isUserMessage` / `extractText` 收窄成不依赖 `any` 的实现：给 `ctx.on('session/event', (session, event) => …)` 的回调标注 `SessionEvent`（从 `@deepseek-ai/dsh-session/types` 导入），先用 `isAppendSurfaceEvent` 与 `event.type === 'user/message'` 收窄，再读 `event.data.content`；写一个纯函数测试拿构造的事件验证 `extractText`；
 4. （进阶）实现启动时若 `memories.json` 缺失但 `MEMORY.md` 存在，则从 Markdown 重建索引（`- [id] \`tag\` content` 行的解析）。
 
 ## 小结
 
 - 记忆插件 = 三工具（结构化契约）+ 被动捕获（事件系统）+ 双写存储（JSON 权威 + MD 镜像）；
 - **`ctx.on('session/event', (session, event) => …)`：第一个参数是 Session**，写成单参数会把 Session 当事件；
-- 用户消息的事件类型是 `user/message`；`turn/*`、`step/*`、`tool/call` 是会话事件类型，不是 Cordis 事件；
-- 事件集成第一课：**先打印后处理**，再收窄为精确判断，失败静默；
-- 不确定的扩展点（注入）宁可留作开关，不照抄不确定的签名；
+- 用户消息的会话事件类型是 `user/message`（`event.data` 是 `UserMessage`，surface 事件 0.4.0 带 `surfaceOp`，用 `isAppendSurfaceEvent` 先筛追加式）；`turn/*`、`step/*`、`tool/call` 是会话事件类型，不是 Cordis 事件；
+- 事件集成第一课：**先打印后处理**，再收窄为精确判断；被动捕获的异步块要自己兜错，失败记日志而不是丢成 unhandled rejection；
+- 注入不再“待定”：`ctx.systemPrompt.section({name, order, text})` 是已核实的系统提示段路径（本插件用 `config.injectPrompt` 默认关）；`agent/pre-step` waterfall 可通过 `{kind:'enter', messages}` 改写进入步骤的消息，`agent.inject()` 只保证下一次 pre-step 可见而不唤醒空闲 agent；
 - 召回打分保持简单可解释：词重叠 + 新近度半衰期；
 - 下一篇从单个插件走向架构：事件系统深水区、服务提供与三层能力拆分。
 

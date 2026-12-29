@@ -1,6 +1,7 @@
 ---
 title: "大模型微调方案如何选择"
 date: 2026-05-10T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -13,7 +14,7 @@ tags: ["大模型", "微调", "LoRA"]
 
 ## 回答
 
-微调是让预训练大模型适应特定领域或任务的关键技术。不同的微调方案在效果、成本和效率上有巨大差异，选错方案可能导致资源浪费或效果不佳。
+微调是让预训练大模型适应特定领域或任务的一种技术，不是所有问题的默认答案。**截至 2026-12 核对**：先用 Prompt、Few-shot、检索和工具调用建立可测基线，再比较微调是否在目标任务上带来净收益；不同的 PEFT/全量方案在可训练参数、训练显存、极限质量和部署方式上各有取舍。下面的资源数字都是特定配置的估算，实际以模型结构、序列长度、batch、激活检查点、优化器实现和硬件为准。
 
 ### 一、微调方案概览
 
@@ -29,16 +30,18 @@ tags: ["大模型", "微调", "LoRA"]
 
 全量微调更新模型的所有参数。
 
-**显存计算**（以7B模型为例）：
+**显存计算**（以 7B 模型、混合精度 AdamW 为例，数量级估算）：
 
 ```
-模型参数: 7B × 2 bytes (FP16) = 14 GB
-梯度: 7B × 2 bytes = 14 GB
-优化器状态 (AdamW): 7B × 8 bytes = 56 GB
-激活值: ~4 GB
-───────────────────────────
-总计: ~88 GB → 至少需要4×A100(40GB)
+FP16/BF16 权重:       7B × 2 B = 14 GB
+FP16/BF16 梯度:       7B × 2 B = 14 GB
+FP32 主权重:          7B × 4 B = 28 GB
+AdamW 一阶/二阶矩:    7B × 8 B = 56 GB
+──────────────────────────────────
+仅权重/梯度/优化器 ≈ 112 GB（十进制），尚未计激活值和通信缓冲
 ```
+
+原稿的 `~88 GB` 漏掉了混合精度常见的 FP32 主权重，且把激活值写成固定的 `~4 GB`。激活值和中间 logits 随序列长度、batch、隐藏维度增长，可用激活检查点（gradient checkpointing）显著降低但会增加重算；ZeRO/FSDP 等分片策略把优化器状态、梯度、参数切到多卡，不是单卡显存公式。**先说“总量多少钱、几张卡、每张卡放哪部分”，再谈能否跑。** 例如 7B 全量微调通常需要远高于 112 GB 的聚合显存余量，4×A100 40GB 也只是可能容纳一部分组合，不能当作普适最低配置。
 
 **问题**：
 - 显存需求巨大，7B模型需要4张A100
@@ -129,15 +132,16 @@ type LoRALayer struct {
 }
 
 func NewLoRALayer(weight *Matrix, rank int, alpha float32) *LoRALayer {
-	d := weight.Rows
+	inDim, outDim := weight.Rows, weight.Cols
 	scale := alpha / float32(rank)
 
-	a := NewMatrix(d, rank)
-	b := NewMatrix(rank, d)
+	a := NewMatrix(inDim, rank)
+	b := NewMatrix(rank, outDim)
 
 	for i := range a.Data {
-		a.Data[i] = rand.Float32() * 0.01
+		a.Data[i] = (rand.Float32()*2 - 1) * 0.01
 	}
+	// B 保持为 0：初始时 ΔW = 0，训练从基座模型的行为出发。
 
 	return &LoRALayer{
 		OriginalWeight: weight,
@@ -205,30 +209,36 @@ func (m *LoRAModel) MergeAll() map[string]*Matrix {
 }
 ```
 
+上面的修正让适配器支持非方阵线性层：若基座权重形状是 `(inDim, outDim)`，则 `A` 为 `(inDim, rank)`、`B` 为 `(rank, outDim)`，`ΔW = scale × A × B`。LoRA 的 `A/B` 初始化、scale 定义、dropout 和哪些模块加适配器，在不同库中有差异（如 PEFT 的 `lora_alpha`/`r`）；这里用 `A` 小随机、`B=0` 保证训练起点等价。示例只覆盖矩阵乘法，不含反向传播、量化反量化、bias、adapter dropout 和多适配器管理。
+
 **LoRA的关键参数**：
 
 | 参数 | 推荐值 | 说明 |
 |------|--------|------|
-| rank (r) | 8~64 | 越大表达能力越强，但参数越多 |
-| alpha | 2×rank | 缩放因子，控制LoRA的影响强度 |
-| target_modules | q_proj, v_proj | 通常只对Attention的Q/V矩阵加LoRA |
+| rank (r) | 8~64 作为起点 | 越大表达能力通常越强但参数越多、过拟合和通信开销风险也上升；用验证集选，不凭大小判断 |
+| alpha | 常见起点 `2×r` | 只决定缩放 `alpha/r` 的一部分；学习率、rank、dropout 要联合调 |
+| target_modules | 按架构命名 | `q_proj/v_proj` 只是常见起点，很多任务也覆盖 `k_proj/o_proj` 和 MLP；需查具体模型的模块名与显存预算 |
+
+LoRA 适配器可以合并回基座权重以消除推理额外分支，但合并有前提：同一基座上只合并预期适配器，权重布局/量化格式兼容，且合并后做数值和任务回归。多租户同时使用不同适配器时通常不合并，而是由推理引擎管理 adapter 缓存；这种情况下 adapter 加载、切换、量化基座兼容性和批调度会成为新成本。全量微调也不是“数据超过 100K 就必须”：数据量不是唯一决策变量，若 PEFT 在验证集上持续欠拟合且全量微调的收益足以覆盖训练与多版本部署成本，再考虑全量。
 
 ### 四、QLoRA
 
 QLoRA在LoRA基础上增加了量化，进一步降低显存需求。
 
-**核心创新**：
-1. **4-bit NormalFloat量化**：信息论最优的量化数据类型
-2. **双重量化**：对量化常数本身再次量化，节省0.37bit/参数
-3. **分页优化器**：利用CPU内存分页，避免OOM
+**核心创新（按 QLoRA 论文）**：
+1. **4-bit NormalFloat（NF4）**：针对按分块缩放的近似正态权重，在正态假设下接近信息论最优的 4-bit 表示；它是量化数据类型和映射，不是对所有分布、所有任务的通用最优。
+2. **双重量化**：对第一层量化常数再次量化。论文报告平均每参数节省约 0.37 bit；节省量依分块大小、常数分布和实现而变。
+3. **分页优化器**：借助 CUDA 统一内存管理，在显存紧张时把优化器状态临时分页到 CPU 内存，再按需调回；它是缓解峰值 OOM 的机制，不承诺“不会 OOM”，性能和可用性取决于训练框架、硬件和配置。
 
-**显存对比**（7B模型）：
+**显存对比的数量级示意**（7B 模型；训练长度、batch、beta、检查点开关都会改变结果）：
 
 ```
-Full Fine-tuning: ~88 GB → 4×A100
-LoRA (FP16):      ~28 GB → 1×A100
-QLoRA (4-bit):    ~10 GB → 1×RTX 4090
+Full FT（混合精度 AdamW）：约 112 GB 起（不含激活/通信）
+LoRA（FP16 基座）：基座权重约 14 GB + 激活 + 少量优化器/梯度
+QLoRA（4-bit 基座）：基座权重量级约 3.5–4 GB + 激活 + 优化器/临时缓冲
 ```
+
+因此 QLoRA 的“10 GB 能跑 7B”只在特定模型的层数、序列长度、batch、梯度检查点、compute dtype 等配置下可能成立，不能推成“单张 RTX 4090 一定够”。部署时还要区分训练显存和推理显存：训练用 4-bit 基座 + LoRA，不等于推理也用同样量化方式；合并后的权重、量化方式和推理引擎要分别验证。参考 [LoRA 论文](https://arxiv.org/abs/2106.09685)、[QLoRA 论文](https://arxiv.org/abs/2305.14314) 和 [PEFT LoRA 文档](https://huggingface.co/docs/peft/developer_guides/lora)。
 
 ### 五、方案选型决策
 
@@ -290,14 +300,14 @@ func LoadDataset(path string) (*Dataset, error) {
 	}
 
 	var samples []TrainingSample
-	for _, line := range strings.Split(string(data), "\n") {
+	for lineNo, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		var s TrainingSample
-		if err := json.Unmarshal([]byte(line), s); err != nil {
-			continue
+		if err := json.Unmarshal([]byte(line), &s); err != nil {
+			return nil, fmt.Errorf("line %d: %w", lineNo+1, err)
 		}
 		samples = append(samples, s)
 	}
@@ -313,10 +323,23 @@ func (d *Dataset) Validate() error {
 		if s.Messages[0].Role != "system" && s.Messages[0].Role != "user" {
 			return fmt.Errorf("sample %d: first message must be system or user", i)
 		}
-		for _, m := range s.Messages {
+		hasAssistant := false
+		for j, m := range s.Messages {
 			if m.Role != "system" && m.Role != "user" && m.Role != "assistant" {
 				return fmt.Errorf("sample %d: invalid role %q", i, m.Role)
 			}
+			if m.Role == "assistant" {
+				hasAssistant = true
+			}
+			if j > 0 && m.Role == "system" {
+				return fmt.Errorf("sample %d: system message must be first", i)
+			}
+		}
+		if !hasAssistant {
+			return fmt.Errorf("sample %d: must contain at least one assistant target", i)
+		}
+		if s.Messages[len(s.Messages)-1].Role != "assistant" {
+			return fmt.Errorf("sample %d: last message must be assistant target", i)
 		}
 	}
 	return nil
@@ -339,18 +362,35 @@ func (d *Dataset) Stats() {
 }
 ```
 
+旧版 `json.Unmarshal(..., s)` 传的是结构体值而不是指针，错误被忽略后样本会被静默跳过；上面改为 `&s` 并在坏行立即报错。`len(content)/4` 只是英文的粗暴估算，中文 UTF-8 字节数和实际子词切分并不对应，不应用于计费、截断或长度上限；生产中用目标模型的 tokenizer 并保留特殊 token 开销。数据校验也应覆盖空内容、相邻同角色消息、工具调用/结果的配对、标签泄漏、PII、重复样本和评估集污染。
+
 ### 七、总结
 
-微调方案的选择取决于三个因素：**GPU资源、数据量、效果要求**。
+微调方案的选择取决于目标与基线差距、可用数据、训练/服务预算、延迟和许可，而不是只看 GPU 显存和数据条数。
 
 **核心结论**：
-1. **LoRA是性价比最高的方案**，90%的场景下足够
-2. **QLoRA让消费级GPU也能微调7B模型**，极大降低门槛
-3. **Full Fine-tuning只在数据量极大时才有必要**
-4. **数据质量比微调方案更重要**，1000条高质量数据胜过10000条噪声数据
-5. **rank=16, alpha=32是安全的默认配置**
+1. **先建立基线和验收集**：没有明确指标、允许误差和冻结的测试集，就不知道微调是否值得。
+2. **预算受限的任务通常从 LoRA/QLoRA 开始验证**，但不是自动优于其他方案；若任务需要学新知识、大幅改变行为或 PEFT 持续欠拟合，再评估全量微调、继续预训练、检索或工具增强。
+3. **QLoRA 降低训练门槛**，但显存取决于模型和训练配置，部署格式/推理成本另算。
+4. **数据质量与覆盖面比数量更重要**，但“1000 条高质量胜过 10000 条噪声”只是经验判断，需在 held-out 上验证。
+5. **rank=16、alpha=32 只能作为起点**，最终由目标任务、基座、目标模块、学习率和验证集决定。
 
-**行业实践**：
-- **Hugging Face PEFT**：最流行的LoRA/QLoRA训练库
-- **LLaMA-Factory**：一站式微调平台，支持多种方案
-- **Axolotl**：配置驱动的微调工具
+### 八、上线前的误差与成本对照（截至 2026-12）
+
+| 目标 | 对比 | 必须记录 |
+|------|------|----------|
+| 任务质量 | 基座直接推理 vs RAG vs LoRA vs 全量（按预算） | 冻结测试集、指标、置信区间、失败样例 |
+| 泛化/遗忘 | 目标域提升 vs 通用能力/安全拒答/格式遵循退化 | 分能力回归集、near-duplicate 检查 |
+| 训练稳定性 | 不同 seed、rank、alpha、学习率、序列长度、batch | 训练/验证 loss、梯度范数、是否欠拟合/过拟合 |
+| 推理经济性 | 未合并 adapter、已合并、量化基座、不同推理引擎 | TTFT、每输出 token 延迟、显存、批次吞吐、可服务 adapter 数 |
+| 数据合规 | 训练/评估来源、许可、删除请求 | 数据版本、保留策略、去标识化，文档中不记录密钥 |
+
+**核对来源（截至 2026-12）**：[LoRA](https://arxiv.org/abs/2106.09685)、[QLoRA](https://arxiv.org/abs/2305.14314)、[Hugging Face PEFT](https://huggingface.co/docs/peft/developer_guides/lora)。论文数字针对其模型与实验设置，不能直接外推到任意硬件或 2026 年的新架构。
+
+**常见工具（非排名）**：Hugging Face PEFT 提供 LoRA/QLoRA 等参数高效微调实现；LLaMA-Factory、Axolotl 提供配置驱动的训练流程。具体支持模型、依赖版本和量化后端以对应版本的官方文档为准。
+
+### 相关阅读
+
+- [Embedding 模型训练与评估](/posts/reading/note/quesiton/embedding-model-training/)
+- [大模型推理服务优化](/posts/reading/note/quesiton/llm-inference-optimization/)
+- [RAG 系统设计](/posts/reading/note/quesiton/rag-system-design/)

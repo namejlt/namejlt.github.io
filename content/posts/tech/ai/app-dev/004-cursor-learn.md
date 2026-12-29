@@ -1,6 +1,7 @@
 ---
 title: "AI 应用开发-004 Cursor数据可视化与洞察实战"
 date: 2025-05-26T09:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/应用开发"]
@@ -12,6 +13,8 @@ tags: ["AI", "应用开发", "大模型", "cursor", "数据可视化"]
 在掌握了Cursor的基础用法和规则体系之后，本章节将深入实战层面，通过数据可视化与数据洞察两个核心场景，展示如何用Cursor高效完成从数据处理到可视化呈现的全流程开发。数据可视化是AI应用开发中连接"数据"与"决策"的关键桥梁，而Cursor的AI辅助能力可以让这一过程效率提升数倍。
 
 本章将覆盖三大实战场景：多Excel报表自动化处理、疫情实时监控大屏搭建、以及DeepSeek本地私有化部署与Prompt工程结合。每个场景都包含完整的代码实现和Cursor协作技巧。
+
+**截至 2026-12 核对。** 数据清洗/展示代码是本地教学样例，不代表真实生产数据；疫情接口使用占位地址，不会凭空生成实时数据；Ollama 示例需本机模型与足够内存，本次未连接真实服务。代码中用到的模型、参数和包 API 以文末官方资料为准。
 
 ## 一、多Excel报表自动化处理
 
@@ -52,7 +55,7 @@ tags: ["AI", "应用开发", "大模型", "cursor", "数据可视化"]
 1. 读取data目录下所有xlsx文件（约10张销售报表）
 2. 每张报表格式相同：日期、产品名、销售额、区域
 3. 合并所有报表到一个DataFrame
-4. 清洗：去除空行、统一日期格式、处理异常值（负数销售额置为0）
+4. 清洗：去除缺少日期/产品/销售额的行，统一日期格式；负金额单独告警并从销售汇总中排除，不能静默当成零收入
 5. 按区域和月份汇总，输出汇总表
 6. 生成月度趋势图
 ```
@@ -78,6 +81,10 @@ def load_and_merge_excel(data_dir: str = "data") -> pd.DataFrame:
     for file in data_path.glob("*.xlsx"):
         try:
             df = pd.read_excel(file, engine="openpyxl")
+            required = {"日期", "产品名", "销售额", "区域"}
+            missing = required - set(df.columns)
+            if missing:
+                raise ValueError(f"缺少列: {sorted(missing)}")
             df["source_file"] = file.name
             dfs.append(df)
             logger.info(f"成功读取: {file.name}, 行数: {len(df)}")
@@ -93,13 +100,15 @@ def load_and_merge_excel(data_dir: str = "data") -> pd.DataFrame:
 
 
 def clean_data(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.dropna(subset=["日期", "产品名", "销售额"])
-
+    df = df.copy()
     df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
-    df = df.dropna(subset=["日期"])
-
-    df["销售额"] = pd.to_numeric(df["销售额"], errors="coerce").fillna(0)
-    df.loc[df["销售额"] < 0, "销售额"] = 0
+    df["销售额"] = pd.to_numeric(df["销售额"], errors="coerce")
+    invalid_dates = int(df["日期"].isna().sum())
+    invalid_amounts = int(df["销售额"].isna().sum())
+    negative_amounts = int((df["销售额"] < 0).sum())
+    logger.warning("异常行：日期无效=%d，金额非数值=%d，负金额=%d", invalid_dates, invalid_amounts, negative_amounts)
+    df = df.dropna(subset=["日期", "产品名", "销售额"])
+    df = df[df["销售额"] >= 0]
 
     df["月份"] = df["日期"].dt.to_period("M").astype(str)
     logger.info(f"清洗完成，剩余行数: {len(df)}")
@@ -128,13 +137,14 @@ if __name__ == "__main__":
     merged_df = load_and_merge_excel("data")
     cleaned_df = clean_data(merged_df)
     summary_df = summarize_by_region_month(cleaned_df)
+    Path("output").mkdir(parents=True, exist_ok=True)
     summary_df.to_excel("output/summary.xlsx", index=False)
     plot_monthly_trend(cleaned_df)
 ```
 
 #### 步骤三：Cursor协作技巧
 
-- 使用`@file`指令指定已有的数据文件，让Cursor理解数据结构
+- 把表头、数据类型和一两行**脱敏后**的样例写成数据字典，或提供读取后的 `df.head()` 与 `dtypes`；不要把真实员工/客户明细直接贴进对话，也不要期待 `@file` 解析二进制 Excel 就能理解全部格式。
 - 逐步迭代：先让Cursor生成基础合并逻辑，再追加清洗和可视化
 - 遇到pandas警告时，直接粘贴警告信息让Cursor修复
 
@@ -143,6 +153,8 @@ if __name__ == "__main__":
 ### 2.1 场景描述
 
 搭建一个疫情数据实时监控大屏，展示全国各省市疫情数据、趋势曲线和区域热力图。这是数据可视化中典型的Dashboard场景，涉及数据获取、实时更新、多图表联动。
+
+**代码边界：** `https://api.example.com/epidemic` 是明确的占位服务，不可当作可联网的数据源。要复现，应替换为经授权的数据接口并记录 `fetched_at`、统计口径和缺失值；基础示例只有刷新取数、不包含推送或 WebSocket，也不能保证“实时”。图中未实现的“地图热力图/点击联动”应单列为扩展，不要把 Prompt 中的需求当成已经完成的功能。
 
 ### 2.2 技术选型
 
@@ -175,10 +187,16 @@ class EpidemicDataFetcher:
             response = requests.get(f"{self.api_base}/provinces", timeout=10)
             response.raise_for_status()
             data = response.json()
-            df = pd.DataFrame(data["data"])
+            rows = data.get("data")
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("接口未返回非空 data 数组")
+            df = pd.DataFrame(rows)
+            required = {"province", "current_confirmed", "total_confirmed", "cured", "dead"}
+            if not required.issubset(df.columns):
+                raise ValueError(f"接口字段缺失: {sorted(required - set(df.columns))}")
             logger.info(f"获取省份数据成功，共 {len(df)} 条")
             return df
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError) as e:
             logger.error(f"获取省份数据失败: {e}")
             return None
 
@@ -191,10 +209,13 @@ class EpidemicDataFetcher:
             )
             response.raise_for_status()
             data = response.json()
-            df = pd.DataFrame(data["data"])
+            rows = data.get("data")
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("接口未返回非空 data 数组")
+            df = pd.DataFrame(rows)
             df["date"] = pd.to_datetime(df["date"])
             return df
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError) as e:
             logger.error(f"获取趋势数据失败: {e}")
             return None
 ```
@@ -211,7 +232,7 @@ st.set_page_config(page_title="疫情监控大屏", layout="wide")
 
 fetcher = EpidemicDataFetcher()
 
-st.title("🦠 全国疫情实时监控大屏")
+st.title("全国疫情数据面板（示例接口）")
 
 province_df = fetcher.fetch_province_data()
 trend_df = fetcher.fetch_trend_data()
@@ -248,7 +269,7 @@ if province_df is not None:
     st.subheader("省份明细数据")
     st.dataframe(province_df, use_container_width=True)
 
-st.caption("数据更新时间：每次刷新自动获取最新数据")
+st.caption("数据更新时间取决于已配置的上游接口；示例占位地址不会返回真实数据。")
 ```
 
 #### 步骤三：Cursor高效开发技巧
@@ -257,7 +278,7 @@ st.caption("数据更新时间：每次刷新自动获取最新数据")
 
 1. **先描述布局**：用自然语言描述大屏的整体布局（几行几列、每个区域放什么图表）
 2. **逐区域生成**：让Cursor逐个区域生成图表代码，而非一次性生成整个页面
-3. **样式微调**：对图表颜色、字体大小等细节，直接在代码中修改后让Cursor学习
+3. **样式微调**：把颜色、字号和布局验收写成设计变量/截图对照；修改当前代码或规则即可，不依赖模型跨会话“记住”。
 
 ```plaintext
 // Cursor Prompt 示例
@@ -303,12 +324,16 @@ logger = logging.getLogger(__name__)
 OLLAMA_API = "http://localhost:11434/api/chat"
 
 
-def chat_with_deepseek(messages: list, model: str = "deepseek-r1:7b") -> str:
+def chat_with_deepseek(
+    messages: list, model: str = "deepseek-r1:7b", response_format: dict | None = None
+) -> str:
     payload = {
         "model": model,
         "messages": messages,
         "stream": False
     }
+    if response_format is not None:
+        payload["format"] = response_format  # Ollama 用 JSON Schema 约束最终输出
 
     try:
         response = requests.post(OLLAMA_API, json=payload, timeout=120)
@@ -355,11 +380,13 @@ if __name__ == "__main__":
 
 ### 3.3 Prompt工程在数据洞察中的应用
 
-#### CoT分步骤推理
+#### 分步分析：要求可核对依据，不强制输出隐藏思维链
+
+`deepseek-r1:7b` 是推理增强的蒸馏模型。让它把内部推理全文输出会增加延迟，展示的解释也未必等于实际计算过程；应要求结论、依据、假设和风险分开。下面的“步骤”是答案检查表，不是要求模型泄露思维链。
 
 ```python
 def deep_analysis_with_cot(data_description: str) -> str:
-    prompt = f"""请对以下数据进行深度分析，按照思维链（Chain of Thought）逐步推理：
+    prompt = f"""请对以下数据进行审慎分析：
 
 数据：{data_description}
 
@@ -368,7 +395,7 @@ def deep_analysis_with_cot(data_description: str) -> str:
 步骤3：识别异常值和潜在风险
 步骤4：基于以上分析，给出具体可执行的建议
 
-请逐步展示你的推理过程。"""
+只输出简洁结论、每条结论对应的数据依据、必要假设和不确定性；信息不足时明确说“不足以判断”，不要编造归因。"""
 
     messages = [{"role": "user", "content": prompt}]
     return chat_with_deepseek(messages)
@@ -378,30 +405,32 @@ def deep_analysis_with_cot(data_description: str) -> str:
 
 ```python
 def structured_analysis(data_description: str) -> dict:
-    prompt = f"""你是一位企业数据顾问。请分析以下数据，并严格按照JSON格式输出。
+    schema = {
+        "type": "object",
+        "properties": {
+            "trend": {"type": "string", "enum": ["上升", "下降", "平稳", "不足以判断"]},
+            "key_findings": {"type": "array", "items": {"type": "string"}},
+            "risks": {"type": "array", "items": {"type": "string"}},
+            "recommendations": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["trend", "key_findings", "risks", "recommendations"],
+        "additionalProperties": False,
+    }
+    prompt = f"""你是企业数据分析顾问。请依据以下数据给出可核对结论，不要自行补充数据中没有的事实。
 
 数据：{data_description}
 
-输出格式要求：
-{{
-    "trend": "上升/下降/平稳",
-    "confidence": 0.0-1.0,
-    "key_findings": ["发现1", "发现2", "发现3"],
-    "risks": ["风险1", "风险2"],
-    "recommendations": ["建议1", "建议2", "建议3"]
-}}
-
-仅输出JSON，不要输出其他内容。"""
+输出 JSON，至少给出三项 key_findings（若数据不足则指出缺什么）。"""
 
     messages = [{"role": "user", "content": prompt}]
-    result = chat_with_deepseek(messages)
+    result = chat_with_deepseek(messages, response_format=schema)
 
     try:
-        json_str = result.strip()
-        if "```json" in json_str:
-            json_str = json_str.split("```json")[1].split("```")[0].strip()
-        return json.loads(json_str)
-    except json.JSONDecodeError:
+            data = json.loads(result.strip())
+            if data.get("trend") not in schema["properties"]["trend"]["enum"]:
+                raise ValueError("趋势枚举无效")
+            return data
+    except (json.JSONDecodeError, ValueError):
         logger.warning("JSON解析失败，返回原始文本")
         return {"raw_response": result}
 ```
@@ -410,11 +439,11 @@ def structured_analysis(data_description: str) -> dict:
 
 | 维度 | 建议 |
 |------|------|
-| 硬件 | 7B模型至少8GB显存，14B至少16GB，32B至少32GB |
-| 量化 | 生产环境推荐Q4_K_M量化，平衡性能与精度 |
-| 并发 | Ollama默认支持并发请求，可通过OLLAMA_NUM_PARALLEL调整 |
-| 监控 | 使用`ollama ps`查看运行状态，`nvidia-smi`监控GPU |
-| 安全 | 本地部署仅监听localhost，如需远程访问务必配置认证 |
+| 硬件 | 显存需求=权重+KV cache+运行时开销，随量化、上下文长度、并行数变化。官方 `deepseek-r1:7b` 标签约 7.62B 参数、Q4_K_M 权重约 4.7GB；不能据此承诺 8GB 显存一定可跑，需以目标机器压测为准。CPU/统一内存可运行但延迟通常更高。 |
+| 量化 | Q4_K_M 是显存与质量的一种折中，不是所有任务的“生产最优”；用固定评测集比较量化前后的事实错误、格式成功率和延迟。 |
+| 并发 | Ollama 可并行处理请求；`OLLAMA_NUM_PARALLEL` 会提高资源占用，显存不足时会排队或降低吞吐，应按机器内存、上下文长度和延迟目标压测，不盲目调大。 |
+| 监控 | `ollama ps` 查看已加载模型，`nvidia-smi`/系统监控查看显存与利用率，同时记录请求延迟和超时率。 |
+| 安全 | Ollama 默认本地 API 不应直接暴露公网；如需远程访问，用受控反向代理、TLS、强认证和调用配额。本地模型也不会自动消除日志/数据脱敏问题。 |
 
 ## 四、Cursor实战效率提升总结
 
@@ -430,7 +459,7 @@ def structured_analysis(data_description: str) -> dict:
 2. **分步生成**：复杂项目拆分为小模块，逐个让Cursor生成，避免大段代码失控
 3. **上下文管理**：用`@file`指定相关文件，用Notepad记录方案，保持对话连贯
 4. **错误驱动**：遇到报错直接粘贴给Cursor，比手动排查更高效
-5. **学习反馈**：手动修改AI代码后，用`@fixed`标记让Cursor学习你的风格
+5. **反馈固化为约束**：人工修改后把重复问题写进规则、lint 或单元测试，并在同条件下重跑验收；不要依赖 `@fixed` 或“模型已经记住”。
 
 ### 4.3 常见问题与解决方案
 
@@ -439,7 +468,7 @@ def structured_analysis(data_description: str) -> dict:
 | 生成的pandas代码有SettingWithCopyWarning | 粘贴警告信息让Cursor修复，或要求使用`.copy()` |
 | Streamlit布局不符合预期 | 用ASCII图描述布局结构，让Cursor按图生成 |
 | plotly图表样式不美观 | 提供参考图表截图，让Cursor模仿样式 |
-| 本地模型响应慢 | 使用量化模型，或调整`num_ctx`减少上下文长度 |
+| 本地模型响应慢 | 先记录预填充/生成耗时与显存占用；减少无用的输入与 `num_ctx`，选择目标硬件能承受的模型/量化，必要时换服务化推理。缩短上下文可能截断证据，需同步检查质量。 |
 
 ## 总结
 
@@ -450,3 +479,16 @@ def structured_analysis(data_description: str) -> dict:
 3. **DeepSeek本地部署**：Ollama私有化部署结合Prompt工程，实现安全可控的数据分析能力
 
 核心要点：Cursor不是替代思考，而是加速实现。善用规则、上下文和迭代反馈，可以让AI成为数据可视化开发的高效搭档。
+
+**验收建议：** Excel 流水线用两份含空值、文本金额、负金额和缺列的小表验证异常路径，检查输出目录是否自动创建；大屏先接真实授权接口并显示数据时间，再验证请求失败时是否有明确空态；本地模型在目标硬件记录上下文长度、显存、首 token 延迟和格式校验通过率。本次审校未连接占位疫情接口、未下载模型，也没有执行带密钥的示例。
+
+---
+
+截至 2026-12 核对来源：
+
+- [Ollama — Chat API](https://docs.ollama.com/api/chat)：`messages`、`stream`、`format`（JSON Schema）与 `think` 参数。
+- [Ollama — deepseek-r1:7b](https://ollama.com/library/deepseek-r1:7b)：7B 标签为 Qwen 蒸馏模型，参数规模、量化与权重体积。
+- [Ollama — Structured outputs](https://ollama.com/blog/structured-outputs)：使用 JSON Schema 约束输出，比仅靠 Prompt 要求 JSON 更可靠。
+- [Streamlit — Plotly charts](https://docs.streamlit.io/develop/api-reference/charts/st.plotly_chart)：图表刷新、宽高与交互参数；接口占位与图表联动不在本次实测范围。
+
+[返回系列目录](/posts/tech/ai/app-dev/start/) · [上一篇：AI 辅助编程工具 Cursor](/posts/tech/ai/app-dev/003-ai-code-cursor/) · [下一篇：Embeddings 与向量数据库](/posts/tech/ai/app-dev/005-embeddings-vcdb/)

@@ -1,6 +1,7 @@
 ---
 title: "AI 应用开发-001 API Function Call"
 date: 2025-05-20T09:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/应用开发"]
@@ -11,7 +12,9 @@ tags: ["AI", "应用开发", "大模型"]
 
 AI应用开发最基础的是如何调用大模型API，以及如何使用Function Call机制。在这一阶段中，学习者将学习如何使用Python调用大模型API，例如使用DashScope平台完成情感分析、表格提取等任务，同时理解Function Call机制在工具调用中的关键作用。
 
-未来MCP（多智能体协作协议）将成为未来AI应用开发的核心技术。通过Function Calling机制，智能体可以调用外部工具，但是没有定义如何去调用，MCP就是规范了这个调用外部工具的协议。
+**截至 2026-12 核对。** 本文的接口示例按当时官方文档更新；模型、地域与 SDK 仍会继续演进，运行前请以文末来源为准。以下代码没有在本次审校中调用真实付费服务；涉及密钥的片段只做了静态检查。
+
+MCP 的全称是 **Model Context Protocol（模型上下文协议）**，不是“多智能体协作协议”。Function Calling 主要规范模型如何提出一次工具调用；MCP 规范 Host/客户端与 Server 如何发现工具、资源和提示词并交换消息。两者处在不同层，MCP 也不是 Function Calling 的替代品或多个智能体之间的协调协议。
 
 应用开发基本也解决了大模型的几个薄弱点，包括：
 
@@ -19,7 +22,7 @@ AI应用开发最基础的是如何调用大模型API，以及如何使用Functi
 - 最新信息获取能力
 - 专业领域知识能力
 
-2025年，AI应用开发趋势主要是agent开发，更适应环境的agent。
+“2025 年趋势主要是 Agent 开发”是写作时的观察，不宜当成长期预测。工程上更可靠的做法是：先做可验证的单轮调用与工具闭环，再增加记忆、规划和多步自主性。
 
 ## 零、大模型历史和定义
 
@@ -117,15 +120,15 @@ AI应用开发最基础的是如何调用大模型API，以及如何使用Functi
 
 主要参数规范：
 
-- 输入：prompt/messages、system prompt、temperature等
-- 输出：completion/response、tokens、usage等
-- 功能：stream、function calling、tool use等
+- 输入：`messages`（system/user/assistant/tool 角色）、`tools`、`temperature`/`top_p` 等；推理模型可能忽略或限制采样参数。
+- 输出：`choices[].message`、`finish_reason`、`usage`；流式响应把内容拆成多个 delta，需要客户端拼接。
+- 功能：`stream`、工具调用（OpenAI 兼容接口通常叫 `tools`/`tool_calls`）、结构化输出等，具体支持情况随模型而变。
 
 其他厂商都在一定程度上参考和兼容这一规范，但同时也会根据自身特点进行创新和扩展。这种"兼容+创新"的方式，既保证了生态的统一性，又推动了接口能力的持续进化。
 
 API使用基本按照入参规范调用即可，相关平台已经提供了SDK，开发者可以直接使用。
 
-API通常以HTTP方式提供，以下一些API调用例子：
+API 通常以 HTTPS + JSON 提供。下面改用百炼的 OpenAI 兼容 Chat Completions 接口：SDK 负责协议封装，但 API Key、地域与 BASE_URL 必须匹配。2026-12 官方文档推荐北京业务空间使用 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`；旧域名仍可用。下面的 `DASHSCOPE_WORKSPACE_ID` 是业务空间 ID，不是 API Key。
 
 ### API 使用 代码示例
 
@@ -137,69 +140,47 @@ API通常以HTTP方式提供，以下一些API调用例子：
 - 解析API返回结果
 
 ```python
-import dashscope
-import os
 import logging
+import os
 
-# 设置日志格式
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+from openai import OpenAI
 
-# 从环境变量中读取 API Key，避免硬编码
-DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "sk-xxx")
-dashscope.api_key = DASHSCOPE_API_KEY
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 
-def get_response(messages):
-    """
-    调用 DashScope 模型生成接口获取响应
-    :param messages: 消息列表
-    :return: 模型响应对象或 None（出错时）
-    """
-    try:
-        response = dashscope.Generation.call(
-            model='qwen-turbo',
-            messages=messages,
-            result_format='message'
-        )
-        return response
-    except Exception as e:
-        logging.error(f"调用模型失败: {e}")
-        return None
+def get_client() -> OpenAI:
+    api_key = os.environ["DASHSCOPE_API_KEY"]  # 未配置时立即失败，不发送占位密钥
+    workspace_id = os.environ["DASHSCOPE_WORKSPACE_ID"]
+    return OpenAI(
+        api_key=api_key,
+        base_url=f"https://{workspace_id}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        timeout=20.0,
+        max_retries=2,
+    )
 
 
-def get_response_result(review):
-    """
-    获取模型对评论的情感分析结果
-    :param review: 用户评论内容
-    """
-    messages = [
-        {"role": "system", "content": "你是一名舆情分析师，帮我判断产品口碑的正负向，回复请用一个词语：正向 或者 负向 或者 中性"},
-        {"role": "user", "content": review}
-    ]
-
-    response = get_response(messages)
-
-    if response and hasattr(response, 'output') and response.output.choices:
-        try:
-            content = response.output.choices[0].message.content.strip()
-            logging.info(f"评论: '{review}' -> 分析结果: {content}")
-        except (IndexError, AttributeError) as e:
-            logging.error(f"解析响应内容失败: {e}")
-    else:
-        logging.warning(f"模型未返回有效结果，评论内容: '{review}'")
+def analyze_sentiment(review: str) -> str:
+    completion = get_client().chat.completions.create(
+        model=os.getenv("MODEL", "qwen-plus"),
+        temperature=0,
+        messages=[
+            {"role": "system", "content": "判断评论针对产品体验的情感。只输出：正向、负向、中性、无关之一；无法判断时输出无关。"},
+            {"role": "user", "content": review},
+        ],
+    )
+    if not completion.choices:
+        raise RuntimeError("模型未返回 choices")
+    content = (completion.choices[0].message.content or "").strip()
+    allowed = {"正向", "负向", "中性", "无关"}
+    return content if content in allowed else "无关"
 
 
-# 测试调用
 if __name__ == "__main__":
-    get_response_result('这款音效特别好 给你意想不到的音质。')
-    get_response_result('你谁啊？为什么在这')
-    get_response_result('淘宝是一个平台')
-    get_response_result('京东外卖和美团pk，京东给五险一金，美团没有')
-    get_response_result('功能有些少啊')
-
+    for review in ["这款音效特别好。", "功能有些少啊"]:
+        logging.info("%s -> %s", review, analyze_sentiment(review))
 ```
 
-运行结果：
+下方是 2025-05-20 的旧 SDK 运行快照，仅用于对照当时日志，不是上面代码的当前运行结果：
 
 ```shell
 2025-05-20 09:41:16,778 - INFO - 评论: '这款音效特别好 给你意想不到的音质。' -> 分析结果: 正向
@@ -214,6 +195,8 @@ if __name__ == "__main__":
 - 调用多模态大模型接口
 - 入参：prompt、negative prompt、n、size等
 - 解析API返回结果
+
+模型名已从写作时的 `wanx2.1-t2i-turbo` 更新为截至 2026-12 官方文档列出的 `wan2.2-t2i-flash`。需要真实的百炼 API Key 和可计费账号；输出 URL 通常有时效，示例下载到当前目录，生产代码还应校验 Content-Type、大小和文件名。
 
 ```python
 from http import HTTPStatus
@@ -236,8 +219,8 @@ negative_prompt = "人物"
 
 print('----sync call, please wait a moment----')
 rsp = ImageSynthesis.call(
-    api_key=os.getenv("DASHSCOPE_API_KEY", "sk-xxx"),
-    model="wanx2.1-t2i-turbo",
+    api_key=os.environ["DASHSCOPE_API_KEY"],
+    model="wan2.2-t2i-flash",
     prompt=prompt,
     negative_prompt=negative_prompt,
     n=1,
@@ -275,23 +258,22 @@ else:
 
 ## 二、Function Call
 
-Function Call 是一种通过调用外部函数来实现任务的机制。它允许 AI 模型在执行任务时调用外部函数，而不是直接生成结果。
+Function Calling / Tool Calling 是模型与外部能力协作的接口：开发者把工具名称、说明和 JSON Schema 发给模型，模型可以返回“建议调用哪个工具、参数是什么”，**模型不执行函数**。应用解析参数、做业务校验、调用自己的函数，再把结果作为工具消息交回模型。
 
-它解决了大模型无法实时获取最新信息、专业领域知识和执行复杂任务的问题。同时它提供大模型**自动适应各种环境**的能力，让大模型更智能。
+它能接入实时信息和业务系统，但可用性取决于工具是否可靠、Schema 是否清楚以及应用是否正确校验。它不是让模型获得任意执行权限，也不自动带来安全：工具参数来自不可信模型输出，必须按用户权限和业务规则重新检查。
 
 Function Call 机制的核心思想是：
 
-1. **定义函数**：首先，开发者需要定义一组函数，这些函数可以被 AI 模型调用。每个函数都有一个名称和一组参数。
-2. **调用函数**：当 AI 模型需要执行某个任务时，它会生成一个调用函数的指令。例如，它可能会生成一个指令，要求调用名为 "get_weather" 的函数，并传递参数 "New York"。
-3. **执行函数**：一旦 AI 模型生成了调用函数的指令，它会将该指令传递给外部函数。外部函数会根据指令的要求执行相应的操作，并返回结果。
-4. **返回结果**：外部函数执行完毕后，会将结果返回给 AI 模型。AI 模型可以使用这个结果来完成后续的任务。
+1. **声明工具**：应用提供名称、用途、参数 Schema，以及该工具是否需要审批。
+2. **模型提出调用**：响应中的 `tool_calls` 包含工具名、参数字符串和唯一 `id`；它可能一次提出多个调用，也可能不调用。
+3. **应用执行**：校验 JSON、类型和权限，执行真实函数；写操作还要幂等键、审批和审计。未知工具、非法参数和超时应作为可读错误回传，而不是直接执行。
+4. **回填再生成**：为每个调用追加一条 `role="tool"` 的消息，带上对应的 `tool_call_id`，再请求模型；循环直到没有新的工具调用或达到最大轮数。
 
 Function Call 机制的优点包括：
 
-- **灵活性**：通过 Function Call，AI 模型可以根据需要调用不同的函数，从而实现不同的任务。
-- **可扩展性**：开发者可以轻松地添加新的函数，以扩展 AI 模型的功能。
-- **可维护性**：代码结构清晰，易于维护和扩展。
-- **安全性**：AI 模型可以调用外部函数，而不需要直接执行代码，从而提高了系统的安全性。
+- **可组合**：同一套模型接口可以连接搜索、计算、查询等不同能力；接口清单一变，模型上下文也随之变化，需要评测工具选择率。
+- **可追溯**：保留调用 id、参数、结果和用户身份，能够定位错误；但不能仅凭模型选择了工具就信任参数。
+- **边界清晰**：模型只提出调用，真正权限由外部系统控制；外部内容可能包含间接提示注入，不能把检索文档当系统指令。
 
 Function Call 机制的应用场景包括：
 
@@ -310,6 +292,108 @@ Function Call 机制的应用场景包括：
 - 调用函数获取结果
 - 大模型根据函数结果生成最终结果
 
+#### 2026-12 推荐写法：OpenAI 兼容 `tools`
+
+以下完整片段使用 `tools` → `tool_calls` → `role="tool"` 的新式消息协议，并循环处理一次或多次工具调用。真实运行需要配置百炼 API Key/业务空间 ID 以及高德 Web 服务 Key；本次审校未执行联网天气请求。模型名可用 `MODEL` 覆盖，须选择账号和地域中支持 Function Calling 的型号。
+
+```python
+import json
+import logging
+import os
+
+import requests
+from openai import OpenAI
+
+logger = logging.getLogger(__name__)
+client = OpenAI(
+    api_key=os.environ["DASHSCOPE_API_KEY"],
+    base_url=f"https://{os.environ['DASHSCOPE_WORKSPACE_ID']}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    timeout=20.0,
+    max_retries=2,
+)
+
+TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "get_current_weather",
+        "description": "查询中国城市当前实况天气；只读、无副作用。",
+        "parameters": {
+            "type": "object",
+            "properties": {"location": {"type": "string", "description": "城市名，如 上海市"}},
+            "required": ["location"],
+            "additionalProperties": False,
+        },
+    },
+}]
+
+
+def get_current_weather(location: str) -> dict:
+    key = os.environ["AMAP_API_KEY"]
+    geo = requests.get(
+        "https://restapi.amap.com/v3/config/district",
+        params={"key": key, "keywords": location, "subdistrict": 0, "output": "JSON"},
+        timeout=10,
+    )
+    geo.raise_for_status()
+    data = geo.json()
+    if data.get("status") != "1" or not data.get("districts"):
+        raise ValueError(f"找不到行政区：{location}；高德返回：{data.get('info')}")
+    adcode = data["districts"][0]["adcode"]
+    weather = requests.get(
+        "https://restapi.amap.com/v3/weather/weatherInfo",
+        params={"key": key, "city": adcode, "extensions": "base", "output": "JSON"},
+        timeout=10,
+    )
+    weather.raise_for_status()
+    payload = weather.json()
+    if payload.get("status") != "1" or not payload.get("lives"):
+        raise ValueError(f"高德未返回实况天气：{payload.get('info')}")
+    return payload["lives"][0]
+
+
+def run_weather(query: str, max_rounds: int = 5) -> str:
+    messages = [{"role": "user", "content": query}]
+    for _ in range(max_rounds):
+        response = client.chat.completions.create(
+            model=os.getenv("MODEL", "qwen-plus"), messages=messages, tools=TOOLS, temperature=0
+        )
+        if not response.choices:
+            raise RuntimeError("模型没有返回候选答案")
+        message = response.choices[0].message
+        if not message.tool_calls:
+            return message.content or ""
+        messages.append({
+            "role": "assistant",
+            "content": message.content or "",
+            "tool_calls": [
+                {"id": call.id, "type": "function", "function": {"name": call.function.name, "arguments": call.function.arguments}}
+                for call in message.tool_calls
+            ],
+        })
+        for call in message.tool_calls:
+            try:
+                arguments = json.loads(call.function.arguments)
+                if call.function.name != "get_current_weather" or not isinstance(arguments, dict):
+                    raise ValueError("工具名或参数结构不被允许")
+                result = get_current_weather(location=arguments["location"])
+                content = json.dumps({"ok": True, "data": result}, ensure_ascii=False)
+            except (ValueError, KeyError, requests.RequestException) as exc:
+                logger.warning("工具调用 %s 失败：%s", call.id, exc)
+                content = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+    raise RuntimeError("工具调用轮数超限，未生成最终答案")
+
+
+if __name__ == "__main__":
+    print(run_weather("上海的天气怎样？请说明天气更新时间。"))
+```
+
+失败模式与取舍：高德返回的 `reporttime` 才是观测时间，不能把请求时间写成实况时间；模型可能重复调用或并行提出多个调用，因此程序记录 `tool_call_id`、设置轮数上限并逐个回填。只读天气查询可自动执行；支付、删除、发信等工具必须由服务端验证用户授权、幂等键和审批状态。Schema 的 `additionalProperties: false` 帮助约束模型，但不是 SQL/XSS/命令注入的替代品。API 错误原文也可能包含内部信息，回传给模型和界面之前应脱敏。
+
+#### 2025 旧版 SDK 示例（历史对照，不建议新项目照抄）
+
+下面保留写作时的 DashScope `functions`/`function_call` 写法，便于读懂旧项目。它不等于上文的 MCP；旧参数在新账号、新模型上是否可用需逐一核对。旧日志的日期与天气值只是当时快照。
+
 ```python
 import json
 import os
@@ -323,8 +407,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # 设置 API Key
-dashscope.api_key = "sk-xxx"
-AMAP_API_KEY = os.getenv("AMAP_API_KEY", "xxx")
+dashscope.api_key = os.environ["DASHSCOPE_API_KEY"]
+AMAP_API_KEY = os.environ["AMAP_API_KEY"]
 amap_api_key = AMAP_API_KEY
 
 
@@ -487,15 +571,133 @@ INFO:__main__:第二次响应: {"status_code": 200, "request_id": "ced7a6fb-cb38
 
 ## 三、MCP 使用
 
-MCP是对Function Call的规范，让大模型对外调用的能力更规范化、标准化，也更安全。
+**截至 2026-12 核对：** MCP 是 [Model Context Protocol](https://modelcontextprotocol.io/docs/learn/architecture)，最初由 Anthropic 提出，现由开放社区维护。它规定 Host、客户端、Server 如何协商能力并交换上下文，不是“多个智能体协作协议”，也不是 RFC 风格的 REST 工具网关。协议的数据层使用 JSON-RPC，常见传输为本地 stdio 与远程 Streamable HTTP；旧版 HTTP+SSE 传输仍被部分旧客户端支持。
 
-模型上下文协议（Model Context Protocol，MCP），是由 Anthropic推出的开源协议，旨在实现大语言模型与外部数据源和工具的集成，用来在大模型和数据源之间建立安全双向的连接
+Server 常暴露三类能力：**tools**（可调用动作）、**resources**（可读取数据）和 **prompts**（可复用提示模板）。Host 决定把哪些工具交给模型、何时请求用户同意、如何展示结果。MCP 只规范协议，不负责替服务实现身份认证、租户隔离、参数业务校验或沙箱；远程 HTTP 服务可以使用 OAuth，但部署方仍须配置授权服务器、校验 token audience、限制工具权限。工具提示（annotations）只是给客户端的风险提示，不能替代服务端强制检查。
 
-MCP的发展会以年为单位，让更多的业务场景适用，同时也会有更多的工具和数据源加入。
+### 2026-12 Python SDK v2 最小示例
 
-### 整体架构
+官方 Python SDK v2 的入门接口是 `mcp.server.MCPServer` 和 `mcp.Client`，要求 Python 3.11+；写作时流行的 v1 `FastMCP`/`ClientSession` 写法属于旧接口，升级要读迁移说明。安装：`pip install "mcp[cli]" openai requests`。先保存 `weather_server.py`：
 
-MCP采用客户端-服务器架构，主机应用可以连接多个服务器。
+```python
+import os
+import requests
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+mcp = MCPServer("weather", instructions="天气是只读实时数据，请在回答中保留 reporttime。")
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+def current_weather(location: str) -> dict:
+    """查询中国城市当前实况天气。location 为城市名，例如 上海市。"""
+    key = os.environ["AMAP_API_KEY"]
+    try:
+        geo = requests.get(
+            "https://restapi.amap.com/v3/config/district",
+            params={"key": key, "keywords": location, "subdistrict": 0, "output": "JSON"},
+            timeout=10,
+        )
+        geo.raise_for_status()
+        districts = geo.json().get("districts") or []
+        if not districts:
+            raise ToolError(f"找不到行政区：{location}")
+        live = requests.get(
+            "https://restapi.amap.com/v3/weather/weatherInfo",
+            params={"key": key, "city": districts[0]["adcode"], "extensions": "base", "output": "JSON"},
+            timeout=10,
+        )
+        live.raise_for_status()
+        lives = live.json().get("lives") or []
+        if not lives:
+            raise ToolError("高德未返回实况天气")
+        return lives[0]
+    except requests.RequestException as exc:
+        # 不让底层异常详情直接外泄；日志记录 request_id 由应用另行实现。
+        raise ToolError("天气上游暂不可用，请稍后重试") from exc
+```
+
+在该文件目录运行 `mcp run weather_server.py --transport streamable-http`，默认端点为 `http://localhost:8000/mcp`。再运行下面的 Host/客户端示例，它列出 MCP 工具，把名称、说明和 `input_schema` 转成模型可用的函数定义，调用后再把 MCP 结果交回模型。需要真实的百炼和高德密钥；本次审校只做了接口对照与静态检查。
+
+```python
+import json
+import os
+import anyio
+import requests
+from mcp import Client
+from openai import OpenAI
+
+llm = OpenAI(
+    api_key=os.environ["DASHSCOPE_API_KEY"],
+    base_url=f"https://{os.environ['DASHSCOPE_WORKSPACE_ID']}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    timeout=20.0,
+    max_retries=2,
+)
+
+
+async def main() -> None:
+    async with Client("http://localhost:8000/mcp", read_timeout_seconds=30) as mcp:
+        listed = await mcp.list_tools()
+        by_name = {tool.name: tool for tool in listed.tools}
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.input_schema,
+            },
+        } for tool in listed.tools]
+        messages = [{"role": "user", "content": "上海现在天气如何？给出观测时间。"}]
+        for _ in range(5):
+            reply = llm.chat.completions.create(
+                model=os.getenv("MODEL", "qwen-plus"), messages=messages, tools=tools, temperature=0
+            ).choices[0].message
+            if not reply.tool_calls:
+                print(reply.content or "")
+                return
+            messages.append({
+                "role": "assistant", "content": reply.content or "",
+                "tool_calls": [
+                    {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}}
+                    for c in reply.tool_calls
+                ],
+            })
+            for call in reply.tool_calls:
+                tool = by_name.get(call.function.name)
+                if tool is None:
+                    content = "错误：未知工具"
+                else:
+                    try:
+                        args = json.loads(call.function.arguments)
+                        if not isinstance(args, dict):
+                            raise ValueError("参数必须是对象")
+                        result = await mcp.call_tool(tool.name, args)
+                        if result.is_error:
+                            content = "工具返回错误：" + " ".join(
+                                getattr(block, "text", "") for block in result.content
+                            )
+                        else:
+                            content = json.dumps(result.structured_content, ensure_ascii=False)
+                    except (json.JSONDecodeError, ValueError):
+                        content = "错误：工具参数不是合法 JSON 对象"
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+        print("达到调用轮数上限")
+
+
+if __name__ == "__main__":
+    anyio.run(main)
+```
+
+验证顺序是：先用 MCP Inspector 或直接 `Client.call_tool` 验证 Server，再接模型。常见失败包括：启动了另一个端口、客户端等待无超时、把参数 Schema 写错导致调用前校验拒绝、工具错误被当成正常文本、上游超时被反复重试写操作。生产部署应记录工具名/调用 id/耗时/结果状态，工具输出脱敏并限制大小，远程服务启用 TLS、OAuth 和来源校验。
+
+### 附：2025 年旧稿归档（以下 REST 实现不是 MCP）
+
+下面保留初稿便于对照，但它把自定义 `POST /mcp/invoke` 且用 `function` 字段分发 REST 路由的做法误称为 MCP；它没有 JSON-RPC、初始化协商、`tools/list`/`tools/call` 或标准传输。下列“智能路由”“Hystrix 兼容”“gVisor 沙箱”“满足 GDPR”等也不是 MCP 协议自动提供的能力，不能作为选型依据。新项目使用上一节的 SDK 示例。
+
+### 旧稿整体架构
+
+MCP 采用 Host—Client—Server 架构；一个 Host 可连接多个 Server。旧稿中的示意图只描述通用调用链，不代表协议规定的路由流程。
 
 ![mcp](/imgs/tech/ai/app-dev/mcp.png)
 
@@ -548,7 +750,7 @@ Server通过认证机制访问本地/云端资源。
 
 MCP的创新价值在于构建了大模型与外部系统之间的标准化桥梁，既保留了LLM的灵活性，又赋予了企业级应用所需的可控性、可扩展性和安全性。通过统一的协议规范，开发者可以更高效地构建复杂AI系统，同时降低集成成本和维护难度。
 
-### MCP 代码示例
+### 旧稿“MCP”代码示例（自定义 REST，请勿当作协议示例）
 
 #### 天气查询示例 - MCP实现
 
@@ -568,8 +770,8 @@ import os
 # 初始化日志和 DashScope API Key
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-dashscope.api_key = "sk-xxx"
-AMAP_API_KEY = os.getenv("AMAP_API_KEY", "xxx")
+dashscope.api_key = os.environ["DASHSCOPE_API_KEY"]
+AMAP_API_KEY = os.environ["AMAP_API_KEY"]
 amap_api_key = AMAP_API_KEY
 
 
@@ -819,6 +1021,18 @@ INFO:__main__:调用 MCP 函数: qwen-turbo, 参数: {'messages': [{'role': 'use
 
 ## 总结
 
-大模型是AI应用开发的核心，它的API调用是基础，Function Call机制是扩展，MCP是规范。
+大模型 API 是入口，Function Calling 是模型与应用工具之间的调用约定，MCP 是 Host/客户端与工具服务之间的上下文交换协议。三者相互配合但不等价：模型提出参数，应用执行并担责，MCP 负责标准通信，不能替代业务鉴权和风控。
 
-通过理解这些核心概念并在实践中不断探索和应用，开发者可以更好地把握AI应用开发的要点，构建出更加强大和可靠的AI应用系统。
+练习时先验证“无工具直接回答、单次工具调用、多个调用、非法参数、上游超时、达到轮数上限”六条路径，再接入更多工具。模型/价格/可用地域会调整，示例中的 `qwen-plus` 可通过 `MODEL` 替换，不应把某一次运行截图当成长期接口保证。
+
+---
+
+截至 2026-12 核对来源：
+
+- [阿里云百炼 — OpenAI 兼容 Chat 接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)：业务空间域名、地域匹配、Chat Completions 与工具调用协议。
+- [阿里云百炼 — Function Calling](https://help.aliyun.com/zh/model-studio/qwen-function-calling)：支持模型的工具调用参数与流程。
+- [阿里云百炼 — wan2.2-t2i-flash](https://help.aliyun.com/zh/model-studio/wan2-2-t2i-flash) 与 [万相文生图 V2 API 参考](https://help.aliyun.com/zh/model-studio/text-to-image-v2-api-reference)：模型及 SDK/异步调用说明。
+- [MCP — Architecture overview](https://modelcontextprotocol.io/docs/learn/architecture) 与 [Python SDK v2](https://py.sdk.modelcontextprotocol.io/)：架构、协议版本、`MCPServer`、`Client`、超时与工具错误处理。
+- [高德开放平台 — 天气查询](https://lbs.amap.com/api/webservice/guide/api/weatherinfo) 与 [行政区查询](https://lbs.amap.com/api/webservice/guide/api/district)：接口用途与参数；本次未联网复验第三方服务配额。
+
+[返回系列目录](/posts/tech/ai/app-dev/start/) · [下一篇：Prompt 提示词](/posts/tech/ai/app-dev/002-prompt/)

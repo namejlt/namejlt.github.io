@@ -1,6 +1,7 @@
 ---
 title: "AI 应用开发-017 机器学习实践"
 date: 2025-06-08T09:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/应用开发"]
@@ -9,7 +10,11 @@ tags: ["AI", "应用开发", "大模型", "机器学习", "特征工程", "模�
 
 ## 概述
 
-机器学习是AI应用的数据引擎，掌握机器学习实践能力是从"调API"到"建系统"的关键跨越。本章将系统讲解机器学习的完整工作流：数据预处理、特征工程、模型训练、评估调优和部署上线，并通过客户流失预测项目串联全流程。
+机器学习实践的核心不是“把模型拟合出来”，而是让训练、验证、上线看到同一份可复现的契约。本章用一个**合成数据**客户流失项目演示工作流，并修正旧文中的三类高发错误：在全量数据上拟合预处理器、用测试集挑选模型、API 加载的模型没有经过相同的训练预处理。
+
+> **截至 2026-12 核对。** `scikit-learn` 的 `Pipeline`/`ColumnTransformer` 仍是防止训练-推理偏差的基础工具，FastAPI 仍是可用的服务框架。2026 年新增的模型/服务并不改变这些统计学边界。下面训练代码只使用本机合成数据，可在无网络、无密钥环境运行；它不是对真实运营商流失率的估计。
+
+**系列位置：**[上一篇：AI 算法基础](/posts/tech/ai/app-dev/016-ai-algorithm/) · [下一篇：时间序列模型](/posts/tech/ai/app-dev/018-time-series-model/)
 
 ## 一、机器学习工作流
 
@@ -105,6 +110,8 @@ if __name__ == "__main__":
     logger.info(f"预处理完成:\n{df_processed}")
 ```
 
+**这段是预处理教学，不是可上线流程。** 它没有划分数据，一旦对全表调用 `fit_transform`，中位数、标准差和类别编码就看到了测试集，属于数据泄漏。`LabelEncoder` 还会把城市编码成无序整数，让线性模型误以为“北京 < 上海 < 广州”。正确做法是把 imputer/scaler/encoder 全部放进 `Pipeline`，只在训练集 `fit`，再对验证/测试/线上请求 `transform`；类别用 `OneHotEncoder(handle_unknown="ignore")`，未知类别进入明确桶而不是悄悄变成新编号。下文训练部分使用 `Pipeline`；上面类仅保留说明常见错误，不应复制到生产。
+
 ## 三、特征工程
 
 ### 3.1 特征构建方法
@@ -159,14 +166,18 @@ if __name__ == "__main__":
     logger.info(f"特征数量: {len(df_features.columns)}")
 ```
 
+特征工程同样要分为 `fit` 与 `transform`：`zscore` 的均值/方差只能从训练折估计，`days_since_signup` 应使用观测时点而不是运行训练脚本时的 `Timestamp.now()`，否则离线重跑结果变化并可能泄露未来。阈值裁剪、目标编码、特征选择都只能在训练折拟合。上例只是展示怎么构造列，不能把这些列直接用于评估。
+
 ## 四、模型训练与评估
 
 ### 4.1 客户流失预测项目
 
 ```python
-from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.model_selection import StratifiedKFold, train_test_split, cross_val_score
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score,
     roc_auc_score, classification_report, confusion_matrix
@@ -220,7 +231,7 @@ def train_and_evaluate():
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
 
     models = {
-        "逻辑回归": LogisticRegression(max_iter=1000, random_state=42),
+        "逻辑回归": make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, random_state=42)),
         "随机森林": RandomForestClassifier(n_estimators=100, random_state=42),
         "梯度提升": GradientBoostingClassifier(n_estimators=100, random_state=42)
     }
@@ -231,16 +242,18 @@ def train_and_evaluate():
         y_pred = model.predict(X_test)
         y_prob = model.predict_proba(X_test)[:, 1]
 
+        cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        cv_scores = cross_val_score(model, X_train, y_train, cv=cv, scoring="f1")
         metrics = {
             "accuracy": accuracy_score(y_test, y_pred),
-            "precision": precision_score(y_test, y_pred),
+            "precision": precision_score(y_test, y_pred, zero_division=0),
             "recall": recall_score(y_test, y_pred),
-            "f1": f1_score(y_test, y_pred),
-            "auc": roc_auc_score(y_test, y_prob)
+            "f1": f1_score(y_test, y_pred, zero_division=0),
+            "auc": roc_auc_score(y_test, y_prob),
+            "cv_f1_mean": cv_scores.mean(), "cv_f1_std": cv_scores.std(),
         }
         results[name] = metrics
 
-        cv_scores = cross_val_score(model, X_train, y_train, cv=5, scoring="f1")
         logger.info(f"\n{name}:")
         logger.info(f"  准确率: {metrics['accuracy']:.4f}")
         logger.info(f"  精确率: {metrics['precision']:.4f}")
@@ -249,8 +262,10 @@ def train_and_evaluate():
         logger.info(f"  AUC: {metrics['auc']:.4f}")
         logger.info(f"  5折CV F1: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
 
-    best_model_name = max(results, key=lambda k: results[k]["f1"])
-    logger.info(f"\n最佳模型: {best_model_name}, F1={results[best_model_name]['f1']:.4f}")
+    # 只用训练集交叉验证选模型；test 只对最终选择报告一次。
+    best_model_name = max(results, key=lambda k: results[k]["cv_f1_mean"])
+    logger.info("\n按训练集 CV F1 选择: %s, CV F1=%.4f", best_model_name, results[best_model_name]["cv_f1_mean"])
+    logger.info("选中模型留出 test F1=%.4f（不参与选择）", results[best_model_name]["f1"])
 
     return models[best_model_name], feature_cols
 
@@ -263,6 +278,8 @@ if __name__ == "__main__":
         for feat, imp in sorted(zip(features, importances), key=lambda x: x[1], reverse=True):
             logger.info(f"  {feat}: {imp:.4f}")
 ```
+
+原代码用 `test` 的 F1 选“最佳模型”，测试集参与了选择，分数会乐观偏置；现在只用训练集 5 折 CV 选，测试集只报告最终模型。`f1` 默认针对正类、阈值 0.5 只是默认，不是业务最优；要按漏报/误报成本选阈值，必要时报告 PR-AUC、校准与置信区间。标签由公式合成，只能验证流程能学，不代表真实客户流失规律。
 
 ## 五、超参数调优
 
@@ -296,64 +313,70 @@ def hyperparameter_tuning(X_train, y_train):
 ### 6.1 模型持久化
 
 ```python
+from pathlib import Path
 import joblib
 
 
-def save_model(model, preprocessor, path: str = "model"):
-    joblib.dump(model, f"{path}/model.pkl")
-    joblib.dump(preprocessor, f"{path}/preprocessor.pkl")
-    logger.info(f"模型已保存: {path}")
+def save_model(pipeline, path: str = "model/pipeline.joblib") -> None:
+    """训练得到的整条 Pipeline（预处理+分类器）作为一个版本保存。"""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    # 只加载自己生成且受信任的 joblib；不要反序列化用户上传的文件。
+    joblib.dump(pipeline, path)
+    logger.info("模型已保存: %s", path)
 
 
-def load_model(path: str = "model"):
-    model = joblib.load(f"{path}/model.pkl")
-    preprocessor = joblib.load(f"{path}/preprocessor.pkl")
-    return model, preprocessor
+def load_model(path: str = "model/pipeline.joblib"):
+    return joblib.load(path)
 
 
-def predict_single(model, preprocessor, features: dict) -> dict:
-    df = pd.DataFrame([features])
-    prediction = model.predict(df)[0]
-    probability = model.predict_proba(df)[0][1]
+def predict_single(pipeline, features: dict) -> dict:
+    frame = pd.DataFrame([features])  # 列名、顺序必须与训练一致
+    prediction = pipeline.predict(frame)[0]
+    probability = pipeline.predict_proba(frame)[0][1]
 
     return {
         "churn_prediction": int(prediction),
         "churn_probability": float(probability),
-        "risk_level": "高" if probability > 0.7 else "中" if probability > 0.3 else "低"
+        "risk_band": "high" if probability > 0.7 else "medium" if probability > 0.3 else "low"
     }
 ```
+
+删除单独保存 `preprocessor` 的两件套：训练与线上必须使用同一 `Pipeline`，否则很容易训练用变换后特征、推理却传原始列。旧代码加载 `preprocessor` 后也从未调用，且阈值“高/中/低”没有业务依据。`joblib/pickle` 可执行任意代码，模型文件要校验来源/哈希并限制读取权限。
 
 ### 6.2 FastAPI部署
 
 ```python
+import os
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+# 启动时加载自己训练并发布的 Pipeline；模型文件缺失就拒绝启动。
+pipeline = load_model(os.environ.get("MODEL_PATH", "model/pipeline.joblib"))
 app = FastAPI(title="客户流失预测API")
 
 
 class CustomerFeatures(BaseModel):
-    age: int
-    income: int
-    tenure_months: int
-    monthly_charges: float
-    total_charges: float
-    num_support_calls: int
-    has_premium: int
-    contract_type: int
+    age: int = Field(ge=18, le=120)
+    income: float = Field(ge=0)
+    tenure_months: int = Field(ge=0)
+    monthly_charges: float = Field(ge=0)
+    total_charges: float = Field(ge=0)
+    num_support_calls: int = Field(ge=0)
+    has_premium: int = Field(ge=0, le=1)
+    contract_type: int = Field(ge=0, le=2)
 
 
 @app.post("/predict")
 def predict(customer: CustomerFeatures):
-    features = customer.model_dump()
-    result = predict_single(model, preprocessor, features)
-    return result
+    return predict_single(pipeline, customer.model_dump())
 
 
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    return {"status": "alive"}
 ```
+
+训练完成后需在持久化前执行 `save_model(best_model)`，再启动例如 `uvicorn app:app --host 127.0.0.1 --port 8000`；本篇未启动该服务。`/health` 只是进程存活，生产还要检查模型加载、特征版本与依赖就绪。上线后记录输入分布、缺失率、分数分布、人工复核结果和真实标签回流；性能监控应覆盖漂移与业务成本，发现异常按版本回滚，而不是自动在线更新模型。
 
 ## 七、机器学习最佳实践
 
@@ -368,12 +391,10 @@ def health():
 
 ## 总结
 
-本章系统讲解了机器学习实践：
+1. **工作流**：业务问题→可复现数据→分组/时间切分→训练-only 拟合预处理→交叉验证→独立测试→部署→漂移监控。
+2. **防泄漏**：fit 只接触训练折；缺失填充、缩放、类别编码、特征选择、目标编码都放进可保存的 Pipeline。近重复、同用户和时间未来信息也要切分时处理。
+3. **评估选择**：CV 选模型和超参，测试集只做最终估计；准确率不够时看 F1/召回/PR-AUC、混淆矩阵、校准与成本。真实数据需要置信区间与容错评估，合成数据结果不外推。
+4. **特征工程**：领域知识决定可用信号；重要性和因果不同，时间派生特征必须可由推理时已知信息重算。
+5. **部署与监控**：保存整条 Pipeline，输入做类型/范围校验，保留模型/数据版本，监控延迟、错误率、分数漂移、标签漂移和再训练触发条件。
 
-1. **工作流**：从业务理解到模型部署的完整流程
-2. **数据预处理**：缺失值、异常值、标准化是数据质量的基础
-3. **特征工程**：决定模型上限的关键环节
-4. **模型训练**：多模型对比、交叉验证、超参调优
-5. **模型部署**：持久化 + FastAPI，快速上线预测服务
-
-机器学习是AI应用的数据引擎，与LLM的生成能力互补，共同构建完整的AI系统。
+核对来源：[scikit-learn Pipeline 与复合估计器](https://scikit-learn.org/stable/modules/compose.html)、[交叉验证与模型选择](https://scikit-learn.org/stable/modules/cross_validation.html)、[概率校准](https://scikit-learn.org/stable/modules/calibration.html)、[FastAPI 请求体](https://fastapi.tiangolo.com/tutorial/body/)。本地验证范围：合成数据生成、训练/选择/序列化与推理函数；未调用真实用户数据或外部模型服务。

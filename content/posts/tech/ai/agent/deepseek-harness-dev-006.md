@@ -1,6 +1,7 @@
 ---
 title: "AI Agent-deepseek-harness插件开发006 实战一：本地知识库检索插件kb-lite"
 date: 2026-10-19T11:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/Agent"]
@@ -10,6 +11,8 @@ tags: ["AI", "Agent", "DeepSeek Harness", "插件开发", "dsh", "知识库", "B
 ## 概述
 
 从本篇开始进入实战。目标是做出一个**真正能每天用**的插件：`kb-lite`——本地 Markdown/文本知识库检索。对标社区热门插件 `ICCuse/dsh-knowledge`（kb_add/kb_search）、`imkelt/DSH-RAG`、`Breeze136/dsh-kb-rag`，但做到**零外部依赖**：不装向量模型、不起外部服务、不需要 API Key，配好 overlay 就能跑。
+
+> **基线（以本机 0.4.0-rc.2 安装文档核对，日期 2026-12-29）**：本插件是教程的**自写示例**，不是 DSH 随附包（安装树的 394 个 `@deepseek-ai/*` 包中没有 `kb-lite`、`kb_add`、`kb_search` 等名字，本次全树检索为 0 命中）。它依赖的宿主 API 已按 `@deepseek-ai/dsh 0.4.0-rc.2` 校正：`defineTool` 的 `parameters` 必填、`output.schema` 的显式对象节点必须写 `additionalProperties`、`presentResult` 第二参是 `ToolResult`（额外数据从 `output.presentationMeta` → `result.meta` 取）。代码**本次未实际运行**；文中运行命令是按 Node 24 的类型剥离写的参考形态。社区插件对照表沿用前稿的外部信息，本次未联网复核。
 
 应用场景：把团队文档、会议纪要、API 手册、个人笔记丢进一个目录，之后让 Agent「先查知识库再回答」，答案带出处。
 
@@ -114,18 +117,28 @@ interface KBData {
 
 async function loadKBData(file: string): Promise<KBData> {
   try {
-    return JSON.parse(await readFile(file, 'utf8')) as KBData
-  } catch {
-    return { version: 1, docs: [], chunks: [], df: {}, avgLen: 0 }
+    const parsed = JSON.parse(await readFile(file, 'utf8')) as KBData
+    if (parsed.version !== 1) throw new Error(`不支持的索引版本：${String(parsed.version)}`)
+    return parsed
+  } catch (error) {
+    // 只有“文件不存在”才当作首次使用的空库；JSON 损坏或版本不对必须响亮失败，
+    // 否则下一次 kb_add 会把空库写回去，静默覆盖掉原有索引（数据丢失）。
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { version: 1, docs: [], chunks: [], df: {}, avgLen: 0 }
+    }
+    throw new Error(`读取知识库索引失败（${file}）：${(error as Error).message}`, { cause: error })
   }
 }
 
 async function saveKBData(file: string, data: KBData): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
-  const tmp = `${file}.${process.pid}.tmp`
-  await writeFile(tmp, JSON.stringify(data))
+  // 同一进程可能并发写入；临时文件名带上随机后缀，避免两个写入共用同一个 tmp
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  await writeFile(tmp, JSON.stringify(data), 'utf8')
   await rename(tmp, file) // 原子替换，避免半截文件
 }
+
+> **失败边界**：`loadKBData` 原先用裸 `catch` 把所有错误都当成“空库”，包括索引 JSON 损坏（解析失败）与权限错误。0.4.0 版改为只在 `ENOENT` 时返回空库，其它错误抛给工具调用方——这是本地持久化插件最重要的数据安全线。`saveKBData` 的 `rename` 只保证单次替换的原子性；若要在并发 `kb_add` 下保证“最后写盘的顺序 = 内存里的顺序”，还需要在插件层串行化保存（见 §五的 `persist()` 写队列）。
 ```
 
 ## 三、分词与切块
@@ -319,9 +332,21 @@ export function apply(ctx: Context, config: Config) {
       loading = loadKBData(indexFile).then((data) => {
         kb = new KnowledgeBase(data)
         return kb
+      }).catch((error) => {
+        loading = null        // 索引损坏/权限错误时允许修好后重试，而不是缓存一个永久失败的 Promise
+        throw error
       })
     }
     return loading
+  }
+
+  // 写队列：每次落盘的快照按修改顺序串行写入，避免并发 kb_add 的 rename 乱序
+  let writing: Promise<void> = Promise.resolve()
+  function persist(inst: KnowledgeBase): Promise<void> {
+    const snapshot = JSON.parse(JSON.stringify(inst.toJSON())) as KBData
+    const task = writing.then(() => saveKBData(indexFile, snapshot))
+    writing = task.catch(() => {})   // 一次失败不阻塞后续写入；调用方仍从 task 看到错误
+    return task
   }
 
   /* ---------- kb_add ---------- */
@@ -339,13 +364,14 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            added: { type: 'boolean' },
-            docId: { type: 'string' },
-            title: { type: 'string' },
-            chunkCount: { type: 'number' },
-            truncated: { type: 'boolean' },
-            reason: { type: 'string' },
+            added: { type: 'boolean', required: true },
+            docId: { type: 'string', required: true },
+            title: { type: 'string', required: true },
+            chunkCount: { type: 'number', required: true },
+            truncated: { type: 'boolean', required: true },
+            reason: { type: 'string', required: true },
           },
         },
         render: (_args, value) => [
@@ -382,7 +408,7 @@ export function apply(ctx: Context, config: Config) {
           config.chunkSize,
           config.chunkOverlap,
         )
-        await saveKBData(indexFile, inst.toJSON())
+        await persist(inst)
         return { added: true, docId, title: title ?? 'untitled', chunkCount, truncated, reason: '' }
       },
     }),
@@ -403,9 +429,24 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            hits: { type: 'array' },
-            total: { type: 'number' },
+            hits: {
+              type: 'array',
+              required: true,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  docId: { type: 'string', required: true },
+                  title: { type: 'string', required: true },
+                  source: { type: 'string', required: true },
+                  score: { type: 'number', required: true },
+                  snippet: { type: 'string', required: true },
+                },
+              },
+            },
+            total: { type: 'number', required: true },
           },
         },
         render: (_args, value) => [
@@ -413,20 +454,32 @@ export function apply(ctx: Context, config: Config) {
             type: 'text',
             text: value.hits.length
               ? value.hits
-                  .map((h: any) => `[${h.score}] 《${h.title}》(${h.source})\n${h.snippet}`)
+                  .map((h) => `[${h.score}] 《${h.title}》(${h.source})\n${h.snippet}`)
                   .join('\n\n')
               : '知识库中没有匹配内容。',
           },
         ],
+        // 把展示要用的载荷随结果持久化到 meta（presentResult 与 Web renderer 都能读）
+        presentationMeta: (_args, value) => ({
+          hits: value.hits.map((h) => ({ title: h.title, score: h.score, snippet: h.snippet })),
+          truncated: value.hits.some((h) => h.snippet.endsWith('…')),
+        }),
       },
       // Host 本地消费方（桌面壳/CLI）读这个；内置 Web 卡片走 client 侧 renderer，
-      // 需额外用 output.presentationMeta 派生 metadata——见第 005 篇 5.1。
-      presentResult: (args, value) => ({
-        card: 'search',
-        query: args.query,
-        hits: value.hits,
-        truncated: value.hits.some((h: any) => h.snippet.endsWith('…')),
-      }),
+      // 两者都从 output.presentationMeta 产出的 result.meta 取数——见第 005 篇 5.1。
+      // 0.4.0 签名：第二参是 ToolResult { content, isError, meta? }，不是规范值 value。
+      presentResult: (_args, result) => {
+        const meta = result.meta as { hits: { title: string; score: number; snippet: string }[]; truncated: boolean } | undefined
+        if (!meta) return undefined
+        return {
+          card: 'generic',
+          title: `知识库检索：${meta.hits.length} 条${meta.truncated ? '（片段已截断）' : ''}`,
+          content: [{
+            type: 'text',
+            text: meta.hits.map((h) => `[${h.score}] 《${h.title}》 ${h.snippet}`).join('\n'),
+          }],
+        }
+      },
       async execute(args) {
         const inst = await ready()
         const hits = inst.search(args.query, args.topK ?? config.topK, args.source)
@@ -444,8 +497,23 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            docs: { type: 'array' },
+            docs: {
+              type: 'array',
+              required: true,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', required: true },
+                  title: { type: 'string', required: true },
+                  source: { type: 'string', required: true },
+                  addedAt: { type: 'string', required: true },
+                  chunkCount: { type: 'number', required: true },
+                },
+              },
+            },
           },
         },
         render: (_args, value) => [
@@ -453,7 +521,7 @@ export function apply(ctx: Context, config: Config) {
             type: 'text',
             text: value.docs.length
               ? value.docs
-                  .map((d: any) => `- 《${d.title}》 ${d.chunkCount} 块 · ${d.source} · ${d.addedAt}`)
+                  .map((d) => `- 《${d.title}》 ${d.chunkCount} 块 · ${d.source} · ${d.addedAt}`)
                   .join('\n')
               : '知识库为空，先用 kb_add 入库。',
           },
@@ -475,11 +543,12 @@ export function apply(ctx: Context, config: Config) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,
           properties: {
-            docs: { type: 'number' },
-            chunks: { type: 'number' },
-            terms: { type: 'number' },
-            avgChunkLen: { type: 'number' },
+            docs: { type: 'number', required: true },
+            chunks: { type: 'number', required: true },
+            terms: { type: 'number', required: true },
+            avgChunkLen: { type: 'number', required: true },
           },
         },
         render: (_args, value) => [
@@ -500,11 +569,11 @@ export function apply(ctx: Context, config: Config) {
 
 ### 5.1 设计要点回顾
 
-- **懒加载 + 单飞**：`ready()` 保证首次读盘只发生一次，并发工具调用不打架；
-- **写后即持久化**：每次 `kb_add` 落盘，插件卸载不丢数据——所以不需要 `ctx.effect` 做 flush；
+- **懒加载 + 单飞**：`ready()` 保证首次读盘只发生一次，并发工具调用不打架；失败后可重试（`loading` 重置为 null），成功后 `kb` 常驻内存；
+- **写后即持久化 + 串行写队列**：每次 `kb_add` 经 `persist()` 深拷贝快照、按修改顺序串行落盘，插件卸载不丢数据——所以不需要 `ctx.effect` 做 flush；但要注意失败边界：若 `persist()` 的 `rename` 失败，内存里的 `inst.add()` 已经生效而磁盘没有，工具会报错但下一次检索仍能看到这篇文档；遇到这种情况应重启插件或修复存储后重建索引，而不是假设“报错即回滚”；
 - **领域结果不抛异常**：内容为空返回 `{ added: false, reason }`；文件不存在（基础设施故障）才抛；
 - **signal 传导**：读文件传 `exec.signal`；
-- **卡片意图**：`kb_search` 声明 `search` 卡片并带截断标记。
+- **卡片意图**：`kb_search` 用 `output.presentationMeta` 产出 `hits/truncated`，`presentResult(_args, result)` 从 `result.meta` 读它并返回 `card: 'generic'` 视图。旧稿的 `{card:'search', query, hits, truncated}` 与 `(args, value)` 在 0.4.0 都不合法：`ToolResultView` 的 search 形状要 `shape: 'matches' | 'paths'` 与 `files`/`paths`，而 `presentResult` 第二参是 `ToolResult`。
 
 ## 六、挂载与运行验证
 
@@ -548,7 +617,7 @@ export function apply(ctx: Context, config: Config) {
 
 ```ts
 // scripts/smoke.ts
-import { KnowledgeBase, tokenize, chunkText } from '../src/index.js'
+import { KnowledgeBase, tokenize, chunkText } from '../src/index.ts'
 
 const kb = KnowledgeBase.empty()
 kb.add('playbook', 'docs/playbook.md', '发布前必须完成安全扫描与回归测试。\n\n回滚流程：先切流量再下线。', 500, 80)
@@ -559,8 +628,10 @@ console.log(kb.search('发布前检查', 2))
 ```
 
 ```sh
-node --experimental-strip-types scripts/smoke.ts   # Node 22+ 可直接跑 TS
+node scripts/smoke.ts   # 参考形态：本机运行时为 Node v24.22.3，原生类型剥离默认开启；本次未实际执行
 ```
+
+**运行注意（容易踩的坑）**：纯 `node` 的类型剥离只擦除类型、**不重写模块说明符**，所以上面从 `.ts` 源文件互相导入时，相对路径必须直接写 `../src/index.ts`，不能沿用打包/编译项目里常见的 `../src/index.js` 写法——后者在纯 Node 下会找不到文件。若你的工具链（tsx / tsc 输出 / bundler）要求 `.js` 说明符，就改用该工具链来跑测试，不要两套混用。`src/index.ts` 里 `defineTool` 等宿主包的导入在测试进程里不会被 `execute` 调到，但模块顶层仍会解析 `@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery`、`@deepseek-ai/cordis` 的类型导入（前两个需要作为开发依赖装好）。
 
 ## 七、测试
 
@@ -570,7 +641,7 @@ node --experimental-strip-types scripts/smoke.ts   # Node 22+ 可直接跑 TS
 // test/kb.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { tokenize, chunkText, KnowledgeBase } from '../src/index.js'
+import { tokenize, chunkText, KnowledgeBase } from '../src/index.ts'
 
 test('中文按二元组分词', () => {
   assert.deepStrictEqual(tokenize('深度学习'), ['深度', '度学', '学习'])
@@ -608,12 +679,22 @@ test('序列化后可恢复', () => {
 ```
 
 ```sh
-node --test --experimental-strip-types test/*.test.ts
+node --test test/*.test.ts   # Node v24.22.3 可直接跑；本次未实际执行
 ```
+
+### 7.1 0.4.0 迁移核对清单（kb-lite）
+
+- [x] 四个工具的 `output.schema` 根对象都补了 `additionalProperties: false`，必填属性标了 `required: true`；`hits`/`docs` 数组用 `items` 写出了元素对象 schema，不再是裸 `{ type: 'array' }`（旧写法在 0.4.0 的 `defineTool` 里会报 `additionalProperties must be explicitly true or false`）。
+- [x] `kb_search.presentResult` 改成 `(args, result: ToolResult)`，通过 `output.presentationMeta` 把 `hits`/`truncated` 放进 `result.meta`；Web 侧仍不消费它，要自定义 Web 卡片请写 client renderer。
+- [x] `loadKBData` 只在 `ENOENT` 时返回空库；索引 JSON 损坏或版本不匹配会抛错，不会静默覆盖。
+- [x] 写入用 `persist()` 深拷贝快照 + 串行队列；`saveKBData` 的临时文件名带随机后缀。
+- [x] 工具注册仍然只 `inject: ['tools']`；base 的 `dsh-tool-registry-native` 已启用，所以在 `web`/`headless` 等 base 派生的 profile 上能被模型看到。若你把它装进删掉根注册表的自定义 profile，模型看不到 `kb_*`，且 `ctx.tools.getAll()` 抛 `TOOL_REGISTRY_UNAVAILABLE`。
+- [ ] 未做：向量/embedding 混合检索、增量索引、`fs.watch` 热同步（留作扩展，见 §九）。
+- [ ] 未做：真实 DSH profile 里的端到端联调。本次只做了源码级核对，没有启动插件、没有让模型调用这四个工具。
 
 ## 八、与社区插件的对照
 
-| 插件 | 核心能力 | 与 kb-lite 的差异 |
+| 插件（前稿社区信息，本次未联网复核） | 核心能力 | 与 kb-lite 的差异 |
 |------|----------|-------------------|
 | `ICCuse/dsh-knowledge` | kb_add/kb_search/kb_show/kb_timeline，与 Codex CLI 共享格式 | 格式互通；kb-lite 专注「最小可跑」 |
 | `imkelt/DSH-RAG` | 多目录增量索引、BM25+向量混合检索、可定位来源 | 向量混合是下一步扩展（见下节） |
@@ -641,8 +722,9 @@ node --test --experimental-strip-types test/*.test.ts
 
 - 一个可用插件 = 好配置 + 清晰索引模型 + 守契约的工具；
 - 零依赖中文检索三件套：bigram 分词、段落切块+重叠、BM25；
-- 懒加载+单飞、写后即持久化、原子写，是本地存储插件的标准套路；
+- 懒加载+单飞、写后即持久化、原子写 + 串行写队列，是本地存储插件的标准套路；`ENOENT` 以外的读盘错误必须响亮失败，别静默当空库；
 - 领域结果进规范值，基础设施故障才抛异常；
+- 0.4.0 的 `defineTool` 契约：对象 schema 必须写 `additionalProperties`，必填属性标 `required: true`；`presentResult(args, result)` 从 `result.meta` 读 `presentationMeta` 的产物，Web 卡片走 client renderer；
 - 下一篇实战二：跨会话记忆插件——把事件系统与被动捕获用起来。
 
 ---

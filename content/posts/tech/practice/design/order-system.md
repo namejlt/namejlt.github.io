@@ -1,6 +1,7 @@
 ---
 title: "订单系统设计"
 date: 2025-09-06T09:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/实践/设计"]
@@ -10,6 +11,8 @@ tags: ["设计"]
 ## 订单系统设计
 
 本文要设计一个订单系统，并提供一套完整、可扩展、高可用的架构方案。
+
+> **审校提示（截至 2026-12 核对）**：原文的金额用整数“分”、交易快照、状态历史、幂等和 Saga 意识都是正确方向。但“Redis 预扣库存后发 RocketMQ 半消息，失败就归还库存”不能当作可靠的分布式事务；RocketMQ 事务消息只绑定生产者本地事务与消息，不负责跨库存、优惠券的原子提交。支付回调、超时关单、退款、分片查询也必须有独立的幂等和状态机边界，详见文末“工程审校与补强”。
 
 -----
 
@@ -288,6 +291,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"gorm.io/gorm"
@@ -472,3 +476,105 @@ func (r *orderRepositoryImpl) CreateOrderInTx(ctx context.Context, orderData *Or
 4.  **数据建模**: 采用交易快照和状态历史记录等设计，保证了数据的完整性和可追溯性。
 
 这套架构能够支撑从初创电商到大型平台的业务需求，并通过横向扩展服务和数据库分片来应对未来的业务增长。后续的迭代可以围绕订单履约、逆向流程（退款/退货）、客服工单系统等进行深化设计。
+
+## 工程审校与补强（截至 2026-12 核对）
+
+订单系统的正确性标准很朴素：库存不能卖成负数，钱和订单不能互相“消失”，重复请求只能产生一笔有效业务，回调乱序不能把已付款改成已取消，关单与支付竞争不能让用户付了钱却没有处理路径。下面按这些不变量重排一致性边界。
+
+### 1. 库存：Redis 只能做门卫，数据库账本才是真相
+
+原稿第 3.1、5.3 节把 Redis 扣减作为核心库存，随后依赖事务消息和补偿归还库存，存在多个失败窗口：
+
+- Redis 扣减成功、进程在发半消息前崩溃：库存被占但没有订单，补偿任务没有可追踪的依据。
+- 订单库提交成功、半消息状态的确认丢失：Broker 回查本地事务，但下游预占未必可恢复；若回滚消息并归还 Redis，而订单又已存在，可能产生无库存订单。
+- 补偿接口超时后重试：归还两次会把库存加多，造成超卖；只归还一次又需要额外幂等表。
+- Redis 主从切换、淘汰、内存不足或集群迁移：预占状态丢失，缓存容量不能生成正确的库存账。
+
+库存服务应当拥有权威数据库，缓存只读或做快速拒绝。每个 SKU 的 `sku_stock` 表保存 `total_qty`、`available_qty`、`reserved_qty`、`version`；预占在一个本地事务里写 `stock_reservation`（`reservation_id`、`order_id`、`sku_id`、`qty`、`state=HELD`、`expire_at`、唯一幂等键）并条件更新库存：
+
+```sql
+UPDATE sku_stock
+SET available_qty = available_qty - :qty,
+    reserved_qty  = reserved_qty + :qty,
+    version       = version + 1
+WHERE sku_id = :sku_id
+  AND available_qty >= :qty;
+```
+
+校验影响行数为 1，否则整笔事务回滚。多 SKU 在同一库存库时按 `sku_id` 升序加锁/更新，降低死锁概率；若 SKU 分库，则为每个 SKU 建独立预占并持久化 Saga 状态，失败时按预留键幂等释放。`stock_reservation` 的唯一状态迁移只能是 `HELD -> CONFIRMED` 或 `HELD -> RELEASED`，重复确认/释放返回第一次结果，不可能回退或重复加回库存。缓存用版本号失效或扣减后删除，不能单靠缓存做最终判定。
+
+大促可以把 Redis/Lua 或分段库存当作**限流器和高并发前置快速扣减**，但必须满足：Redis 每次扣减都带 `reservation_id` 持久落库，Redis 丢失能从数据库重建；数据库账本始终是最终裁判；异步订单创建失败时由持久化的补偿任务按 `reservation_id` 释放；定时对账 `available + reserved + sold == total`。如果团队还没有能力维护这套补偿和对账，优先选择数据库条件扣减加排队，而不是让 Redis 成为不可恢复的账本。
+
+### 2. 创建订单：本地事务 + Outbox，不要用“事务消息”跨服务幻想原子性
+
+订单核心服务和库存服务各自拥有数据库时，不存在一个普通的本地事务同时提交二者。Saga 是一串本地事务和可重试的补偿，必须把编排状态持久化；只在内存中 `if err != nil { 归还库存 }` 不够，因为崩溃、重复回调、网络超时都会打断假设。
+
+推荐流程是：库存服务先做幂等预占并返回 `reservation_id`（或直接由库存服务发起本地持久化），订单服务在一个本地事务里写订单主表/明细/状态历史/Outbox；事务提交后由 relay 发布 `OrderCreated`，履约、清购物车、统计等消费者异步处理。失败则 Saga 编排器调用幂等 `ReleaseReservation`。库存预占与订单创建之间的时间窗口由可靠编排器重试直到有确定结果。`RocketMQ` 的事务消息确实通过半消息、提交/回滚和 Broker 回查来协调“生产者本地事务与消息发送”，可用于替代部分 outbox，但它不自动提交库存、优惠券或支付；要把补偿做成持久、幂等、可审计的步骤。参见 [RocketMQ 事务消息机制](https://rocketmq.apache.org/docs/featureBehavior/04transactionmessage/)。
+
+创建接口还要有业务幂等键，不能只靠“先检查 token、再删除 token”：幂等记录与订单在同一个本地事务中落库，唯一约束 `(user_id, idempotency_key)` 或等价全局键保证只有一个请求能插入；同键同请求返回原订单号，同键不同请求摘要返回 `409`。请求超时后客户端重试拿回同一结果，而不是创建第二单。
+
+价格快照应明确币种、商品原价、成交单价、数量、优惠分摊、运费、税费和舍入规则。金额统一用最小货币单位的整数；分摊优惠时按行确定性计算，最后一行承接舍入差额，不能让浮点数或“先展示价、后重算价”造成提交金额漂移。试算阶段只做校验并签发短时有效的交易上下文，最终提交时重新校验商品状态、价格版本、促销资格和地址，若已变化返回新的试算而不是沿用旧价。
+
+### 3. 支付：回调是“可能重复、可能迟到”的事件
+
+支付渠道的页面跳转只代表浏览器回到商户，不能当作收款成功证据。以服务端验签的通知和主动查单为准；通知要验证签名、证书/密钥来源、时间戳和重放窗口，原始报文留存供审计。不要相信通知里的金额直接记账：按 `order_id` 查订单应付金额/币种，再与渠道查单结果核对。Stripe 的[幂等请求](https://docs.stripe.com/api/idempotent_requests)和 Webhook 重试说明体现的是同一原则：网络重试是常态，业务必须用唯一键去重。
+
+建议建立独立的支付流水表，唯一键 `(provider, provider_transaction_id)`，状态如 `RECEIVED -> VERIFIED -> POSTED`；每笔成功支付只能入账一次。订单只有在 `paid_amount >= payable_amount` 后才从 `PENDING_PAYMENT` 迁到 `PAID`，使用带条件的更新：
+
+```sql
+UPDATE order_master
+SET order_status = 20, paid_amount = paid_amount + :amount, version = version + 1
+WHERE order_id = :order_id
+  AND order_status = 10
+  AND version = :expected_version
+  AND paid_amount + :amount >= payable_amount;
+```
+
+影响行数为 0 时读取最新状态和已入账流水判断：若同一渠道流水已经入账，直接返回成功；若是重复通知，不再记账；若金额不符则进入异常账并告警，不能擅自把订单改成已支付。部分支付允许多个支付流水逐步累加，支付完成事件必须由实际账面金额决定。退款是独立的 `refund_order`/`refund_transaction` 聚合，每次退款有唯一业务请求号和渠道幂等键，允许部分多次退款，退款成功只记负数流水一次；不要用订单主状态来回切换表达多笔退款。
+
+### 4. 超时关单与支付竞争
+
+延迟消息/定时任务只是“提醒去检查”，不是精确的定时器。Broker 重启、积压、重平衡都会延迟触发。以数据库 `expire_at` 为准，调度器按到期时间和主键分页扫描，或用延迟消息触发后回到数据库做条件判断；重复触发无副作用。
+
+关单和支付可能同时发生。单纯执行 `UPDATE ... SET status=CANCELED WHERE status=PENDING_PAYMENT` 并不能证明渠道没有收款：若关单先提交、支付通知随后到达，就会出现钱已收但库存已释放的风险。可采用保守流程：到期后先把订单/预占置为 `CLOSING` 或“冻结待判定”，向支付渠道查询或等待其异步通知；确认未支付后再 `CANCELED` 并幂等释放库存。若渠道确认已支付，则继续履约，不释放库存。无法确定时不能随意释放；保留预占并重试/人工异常队列，按预先定义的业务规则处理。若确实发生晚到支付，也要进入可追踪的自动退款/补单流程，而不是丢弃回调。
+
+库存预占过期不能替代支付判定；释放和确认库存都要基于同一个 `reservation_id` 做状态迁移，避免“支付成功确认库存”和“超时释放库存”互相覆盖。监控 `CLOSING` 年龄、无法判定的支付、重复通知比例和预占与账本差异。
+
+### 5. 状态机与逆向流程：把正交状态拆开
+
+原表把履约、退款、取消放在一条枚举里，`REFUNDING` 可以从多个状态进入、又能回到原状态，部分退款/多次售后时无法表达；`REFUNDED` 标成终态也会阻止后续操作。更稳妥的是拆成：**订单履约状态**、**支付状态**、**售后/退款状态**三个维度，由命令服务在一个受限上下文内更新，并写明前置条件和副作用。
+
+| 命令 | 允许的源状态 | 目标状态 | 守卫/幂等要求 |
+| --- | --- | --- | --- |
+| `PayPosted` | `PENDING_PAYMENT` | `PAID` | 已验签、已核对金额、支付流水唯一入账；重复成功通知返回成功 |
+| `TimeoutClose` | `PENDING_PAYMENT`、`CLOSING` | `CANCELED` | 已确认未支付/渠道查询无成功；释放预占幂等 |
+| `StartFulfillment` | `PAID` | `FULFILLING` | 仓库接单且库存确认；重复消息不改状态 |
+| `Ship` | `FULFILLING` | `SHIPPED` | 有有效物流单号；重复发货按出库单幂等 |
+| `Deliver` | `SHIPPED` | `DELIVERED` | 物流/签收事件可信；迟到乱序回报需按事件版本丢弃 |
+| `Complete` | `DELIVERED` | `COMPLETED` | 售后期结束或用户确认；重复命令幂等 |
+| `RequestRefund` | `PAID`/`FULFILLING`/`SHIPPED`/`DELIVERED`/`COMPLETED` | 履约状态不变，创建售后单 | 单独聚合记录退款原因、金额、凭证和状态 |
+
+每次状态变化在同一个数据库事务中写 `order_state_history`、递增 `version` 并写 outbox；命令处理从命令日志取幂等键，禁止直接 `UPDATE status`。对已取消订单的迟到发货、重复的“已签收”和渠道乱序的退款结果，都按状态机拒绝或幂等吸收，并记录审计，不静默覆盖。
+
+### 6. 分库分表、查询与对账
+
+按 `user_id` 分片便于“我的订单”查询，但订单详情、支付回调、商家后台、客服通常只有 `order_id` 或 `seller_id`。可选方案是让 `order_id` 编码分片位（或按 `order_id` 路由表）以供按订单号定位，同时为商家查询维护异步 CQRS 索引；不要让核心支付回调依赖全库扫描。明细、地址、状态历史尽量与主订单同分片，按 `order_id` 的全局唯一性由数据库约束或号段服务保证。若按 `user_id` 分片，创建幂等键必须落在同用户同一分片，这样才能和订单插入同事务；若按 `order_id` 分片，需要单独的幂等表/网关路由并处理重试到不同分片的问题。
+
+大表按时间归档，热库只保留近期未完结订单和必要索引；归档任务按主键小批量复制并校验，删除前列出审计。对账至少分三层：支付渠道结算与支付流水、支付流水与订单实收、库存预占/出库与库存总账。每日任务比较笔数和金额，按 `order_id`/`transaction_id` 定位差异；“本地有单、渠道无单”“渠道成功、本地未入账”“退款已退、订单未记”分别进入不同处理队列。对账本身要幂等、可从原始明细重跑，结果留痕，不能只靠人工看报表。
+
+### 7. 验证与生产清单
+
+1. 并发抢最后一件库存：用多个线程/进程同时预占同一 SKU，验证成功数不超过可售数量、没有负库存、预占键唯一；模拟服务在“预占成功、订单未写”和“订单已写、消息未发”之间崩溃，恢复后只产生确定的补偿结果。
+2. 同一创建幂等键同时提交 10 次，且在落库后注入超时重试：只有一张订单；同键不同金额/商品被拒绝。
+3. Webhook 重放、乱序和金额不符：支付流水只入账一次，订单只进入一次 `PAID`；退款部分多次仍能逐笔核对。
+4. 在超时边界同时触发关单和支付成功：最终只有 `PAID` 或可追踪的退款异常之一，库存不会在未确认支付时被错误释放；延迟消息重复投递无额外副作用。
+5. 状态机随机命令回放：任何最终状态都存在合法路径，历史记录与当前版本一致；取消/完成后不再出现发货等非法迁移。
+6. 监控 Outbox 最老未发布年龄、预占过期数、支付通知失败/验签失败、`CLOSING` 数量、退款差异、库存账本不变量和分片热点；示例代码是伪代码，生产实现需补事务边界、错误处理、拦截器和可观测性，不能直接复制上线。
+
+### 8. 参考资料
+
+- [Apache RocketMQ：Transaction Message](https://rocketmq.apache.org/docs/featureBehavior/04transactionmessage/)
+- [Stripe：Idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [Stripe：Webhooks 与重复事件处理](https://docs.stripe.com/webhooks)
+- [PostgreSQL：Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html)
+- [Debezium：Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html)

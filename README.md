@@ -64,10 +64,9 @@ namejlt.github.io/
 
 ### 前置要求
 
-- 安装 **Hugo Extended** 版本（Extended 包含 SCSS 支持，clarity 主题需要）。
-  - macOS：`brew install hugo`
-  - Windows（Chocolatey）：`choco install hugo-extended -y`
-  - 或从 <https://github.com/gohugoio/hugo/releases> 下载带 `extended` 字样的版本。
+- 安装 **Hugo Extended 0.161.1**（与当前 CI 固定的版本一致）。`hugo-clarity` 主题的 Sass 源码依赖该版本内置的 LibSass；Hugo 0.173 起已移除 LibSass，并会对主题中的旧语法报错。
+  - 从 <https://github.com/gohugoio/hugo/releases/tag/v0.161.1> 下载对应系统的 `extended` 构建包（Windows 为 `hugo_extended_0.161.1_windows-amd64.zip`），解压后加入 `PATH`。
+  - 包管理器若安装了更新的 Hugo，可用 `hugo version` 核对；版本不符时改用上面的固定版本包。
   - 验证：`hugo version`（应显示 `extended`）。
 
 ### 步骤
@@ -178,7 +177,7 @@ tags: ["AI", "应用开发", "大模型"]
 部署由 `.github/workflows/gh-pages.yml` 自动完成：
 
 - **触发**：推送到 `main` 分支，或提交 Pull Request。
-- **流程**：检出代码（含子模块）→ 安装 Hugo Extended → `hugo --minify` 构建 → 发布 `public/` 到 `gh-pages` 分支。
+- **流程**：检出代码（含子模块）→ 安装固定版本的 Hugo Extended（`0.161.1`）→ `hugo --minify` 构建 → 发布 `public/` 到 `gh-pages` 分支。
 - **结果**：GitHub Pages 从 `gh-pages` 分支提供站点，访问 <https://namejlt.github.io/>。
 
 无需手动构建或上传 `public/` 目录。

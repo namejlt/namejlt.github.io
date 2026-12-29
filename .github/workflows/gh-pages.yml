@@ -20,7 +20,9 @@ jobs:
       - name: Setup Hugo
         uses: peaceiris/actions-hugo@v2
         with:
-          hugo-version: 'latest'
+          # Clarity 当前使用的 Sass 语法由 Hugo Extended 的内置 LibSass 编译；
+          # Hugo 0.173+ 已移除 LibSass 支持，固定到已验证兼容的版本。
+          hugo-version: '0.161.1'
           extended: true
 
       - name: Build

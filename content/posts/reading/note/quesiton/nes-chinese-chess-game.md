@@ -1,6 +1,7 @@
 ---
 title: "任天堂NES象棋游戏AI设计"
 date: 2025-05-29T15:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -15,76 +16,68 @@ tags: ["AI", "游戏"]
 
 ## 回答
 
-在任天堂NES的棋类游戏中，电脑AI的设计需在硬件限制下实现高效决策。以象棋游戏为例，其核心原理涉及规则编码、搜索算法优化和评估函数设计，以下从技术实现角度展开分析。
+在 NES/Famicom 上做中国象棋 AI，关键约束是 6502 兼容 CPU 的有限周期、很小的内建 RAM、卡带 ROM/RAM 容量和逐帧渲染。下面把“可核对的硬件事实”“可追溯到具体项目的搜索实现”和“本文用于说明的 Python 原型”分开。**截至 2026-12 核对**：不能假定所有 NES 象棋游戏都采用同一种算法或难度映射，准确结论需要具体 ROM/版本的反汇编和动态验证。
 
-### 一、硬件限制与算法选型
-NES的处理器主频仅1.7 MHz，内存约64KB，无法支持现代深度神经网络或复杂树搜索。因此，开发者采用经典博弈论算法，如**Minimax（极大极小算法）**结合**Alpha-Beta剪枝**，并通过启发式规则降低计算量。例如，限制搜索深度至3-4层，同时利用位操作优化数据处理速度。
+### 一、硬件限制与算法来源
+
+- **CPU 与频率**：NTSC NES/Famicom 的 Ricoh 2A03（6502 内核）CPU 时钟约 **1.789773 MHz**，PAL 的 2A07 约 **1.662607 MHz**。不是“约 1.7 MHz 的统一值”，也没有现代分支预测/大缓存/硬件乘法器；乘除法往往需要软件例程。
+- **内存**：CPU 内部只有 **2 KB RAM**，另有 PPU 内部 2 KB 名称表 VRAM、256 B OAM、调色板 RAM、APU 寄存器等；卡带可带 PRG-ROM/CHR-ROM 和可选 PRG-RAM。64 KB 是 CPU 的地址空间，不是可自由使用的 64 KB RAM。NESdev 的 [CPU 页面](https://www.nesdev.org/wiki/CPU) 与 [CPU 内存映射](https://www.nesdev.org/wiki/CPU_memory_map) 给出了频率、寻址和典型用途。
+- **DMA 不是“后台 AI 协处理器”**：OAM DMA 把 CPU 页面数据拷到 PPU OAM 时，**CPU 会被暂停**（通常约 513/514 个 CPU 周期，取决于对齐）；它不是让 CPU 在拷贝时同时搜索棋步。AI 搜索需要程序自己按周期/时间预算切片，启动新搜索前保存状态，在下一次轮到电脑前完成或续算，不能依赖“渲染的同时自动计算”。见 [NESdev DMA](https://www.nesdev.org/wiki/DMA) 与 [PPU OAM](https://www.nesdev.org/wiki/PPU_OAM)。
+
+可核对的社区案例是 **TXC 红白机中国象棋的 6502 逻辑还原项目**（[txc-chess-engine](https://github.com/eric-wen-dev-it/txc-chess-engine)）。README/验证记录说明：项目从 ROM 还原为 C11，包含合法走法、局面评估、迭代加深、Alpha-Beta；保留棋子身份、着法顺序、位置表、增量评估、主变化优先、杀手着法和选择性延伸。代码不是原作者源码，原卡带作者尚未确认；命令行接受深度 1–4，选择性延伸可到内部更深层。它记录了 100 个局面/257,400 次伪合法判断、210 组搜索最优着与评分、11 组边界测试，以及初始局面 depth 4 的 18,644 个搜索节点对照；这些是**指定样本的差分验证**，不能证明所有局面等价，也不是 NES 原机每秒节点数。README 还明确说其 14 局基准跑在现代电脑的 C 版本上，不能推算 NES 性能或可靠 Elo。没有具体 ROM 的进一步测量时，我们不引用“每秒一万局面”“历史启发提速 6–7 倍”这类数字。
 
 ### 二、规则编码与棋盘表示
-1. **棋子状态数字化**  
-   使用二维数组（如8x8或9x10）表示棋盘，每个元素存储棋子类型（如车、马、炮）和颜色。例如，用1表示红方车，-1表示黑方车，0表示空位。这种结构便于快速访问和修改棋盘状态。
 
-2. **移动规则硬编码**  
-   针对每种棋子编写独立的移动生成函数。例如，马的“日”字移动需检查是否有“别腿”，炮的移动需计算路径上的棋子数量。这些规则通过条件判断实现，确保生成的移动合法。
+1. **棋子状态数字化**  
+   棋盘是 **9 列 × 10 行**，不是 8×8。常见做法是 10×9 的一维/二维数组，用带符号小整数表示棋子类型和红黑方（如 `+1/-1` 表示将帅车等，0 为空）；90 个格子在 6502 上可考虑半字节打包、位棋盘分多字操作或查表，但都要以实际 ROM 布局为准，不能假定它用了哪种。
+
+2. **移动规则必须完整**
+   马要查“别马腿”，象/相不能过河且要查“塞象眼”，士/仕和将/帅限九宫，炮走直线、吃子时恰隔一个炮架，兵/卒过河后才能横走，还有将帅不能照面（飞将）的约束。伪合法走法生成后再检查“走完不能让自己的将帅被将军”，这才是实际对局可用的合法着法；只检查棋子自身形状不够。
 
 ### 三、搜索算法与剪枝优化
-1. **Minimax算法**  
-   递归遍历棋局树，假设双方均采取最优策略：  
-   - 己方（MAX层）选择得分最高的移动；  
-   - 对方（MIN层）选择得分最低的移动。  
-   由于计算量随深度呈指数级增长（如每步50种可能，4层即50⁴=6,250,000种状态），需结合剪枝技术。
 
-2. **Alpha-Beta剪枝**  
-   在搜索过程中动态调整α（当前路径的最大得分）和β（当前路径的最小得分），若子节点得分超出α/β范围则终止搜索。例如，若某路径已找到比当前最优解更差的结果，后续分支无需继续计算。这一优化可将时间复杂度从O(b^d)降至O(b^(d/2))，显著提升效率。
+1. **Minimax 与 Alpha-Beta**
+   Minimax 让己方（MAX）选最高分、对方（MIN）选最低分；Alpha-Beta 维护当前节点可保证的下界 α 与上界 β，把不会影响祖先决策的分支剪掉。最坏时间复杂度仍是 `O(b^d)`，按层排序理想时可达约 `O(b^(d/2))`（Knuth–Moore 分析中的 best-case 级别），不是任何输入都保证；剪枝量高度依着法排序和评价函数。每步约 50 种走法、深度 4 的叶节点数约 `50^4`，但没有剪枝/置换表时完整搜索不现实。
 
-3. **历史启发式优化**  
-   记录曾带来高分的移动，优先搜索这些“历史得分”高的路径。例如，若某步棋多次导致胜利，则在后续搜索中提前评估该移动，更早触发剪枝。此方法可将计算速度提升6-7倍。
+2. **排序与迭代加深**
+   迭代加深先搜浅层得到整步着法顺序，再逐层加深，时间紧时可用上一层的最优着兜底，并不要求固定搜满。主变化优先、杀手着法（同一层导致剪枝的着法）、历史启发式（按导致 cutoff 的次数计分）常联合使用；历史启发式的收益依局面和实现，不能保证固定倍数。置换表可复用相同局面的搜索结果，但 2 KB RAM 下表很小，需结合卡带 RAM/覆盖/分页成本；若局面键不完整会出现严重错误，不能只看“省时间”。
+
+3. **静止搜索/延伸与将帅安全**
+   如果深度到 0 就只看子力，会遇到“吃子只算一层、下一手被反吃”的水平线效应。实际引擎可能用吃子静止搜索、将军延伸、唯一应将延伸或选择性延伸；这些都是要单独验证的工程选择。任何搜索都应只生成合法着法，并在无合法着法时正确判断胜负。
 
 ### 四、评估函数设计
-评估函数是AI决策的核心，需量化局面优劣。典型设计包括：
-1. **子力价值**  
-   为每种棋子赋予固定分值（如车950，马450，炮450），总分差反映实力对比。
 
-2. **位置修正**  
-   棋子位置影响威胁性。例如，兵过河后威胁增加，将帅靠近九宫中心更安全。通过预定义位置权重表调整得分。
-
-3. **灵活度与威胁值**  
-   计算棋子可移动步数（灵活度）和被攻击次数（威胁值）。例如，车在空旷区域灵活度高，被炮瞄准则威胁值上升。
-
-4. **战术组合**  
-   识别特定战术（如当头炮、铁门栓），通过模式匹配触发额外加分或扣分。例如，形成“双车错”杀局时大幅提升评估值。
+评估函数把局面映射为一个可比较的分数，通常是“红方视角”：红方为正，黑方为负，轮到 MIN 层时倾向压低分数。
+1. **子力价值**：车、马、炮、士、象、兵/卒、将帅分别给值，子力差是基础；数值是启发式权重，不等于理论胜率。
+2. **位置修正**：过河兵/卒和接近九宫的棋子可能更有威胁，但“将帅靠九宫中心更安全”不能一概而论，要看对方攻击、己方士象和将帅活动空间；用位置表应在合法局面上做回归测试。
+3. **机动性与威胁**：可走步数、被攻击/保护关系、将军与被将军都会影响评估；把所有“同色相邻”误当保护会奖励棋子互相堵路。最好用真实攻击表/合法着法统计，并注意重复计算和评估成本，避免评估函数的计算量超过搜索本身。
+4. **战术组合**：开局库、残局知识、杀法模式可加分或直接给着法，但模式必须覆盖合法边界；不能把“子力领先”直接等同于已看出必胜。评估只能引导搜索，胜负由合法着法和终止规则判定。
 
 ### 五、难度分级与策略调整
-1. **搜索深度控制**  
-   简单难度使用2-3层搜索，复杂难度增加至4-5层。更深的搜索能预判更多步，但计算时间更长。
 
-2. **评估函数权重调节**  
-   调整子力价值、位置修正等参数。例如，困难模式侧重战术组合得分，简单模式优先保护高价值棋子。
+严格按 ROM 还原时，难度差异可能是搜索深度、时间片、选择性延伸、开局库、着法随机性/权重或提示功能不同；**没有该 ROM 的差分测试，就不能断言具体等级对应 3/4/5 层**。TXC 的命令行深度 1–4 是社区工具参数，不是已经确认的原版难度菜单映射。本文原型把 `difficulty` 映射到搜索深度，仅用于演示，不代表 NES 原作。
 
-3. **开局库与残局策略**  
-   预存常见开局走法（如中炮、屏风马）和残局必胜定式（如单车必胜士象全），直接调用而非实时计算，减少计算量。
+- 低难度可通过限制搜索深度/时间或使用更简单的评估来加快响应，但要避免搜索深度为 0、丢掉回合或随机送将；降低强度应通过有界的着法选择/评估差异实现，并允许可复现的对照。
+- 高难度增加深度/时间，但要受帧预算约束；搜索必须有确定的时间/节点上限、可中断/续算状态和终止判断，否则玩家会感到卡顿。
+- 开局库/残局表能省节点，但占据 ROM/RAM 且要按真实规则校验；“单车必胜士象全”等残局知识是具体规则/搜索结合的问题，不能笼统当作一个查表值。
 
 ### 六、硬件优化与实现技巧
-1. **位操作加速**  
-   用位掩码表示棋子位置（如每个bit代表一个棋盘格），通过位运算快速判断移动合法性。例如，车的直线移动可用按位与运算检测路径是否畅通。
 
+1. **数据布局与位操作**
+   棋盘 90 格超过 6502 单字节，可用多字节位图、每格一字节或并行数组；查表可代替昂贵乘除、预计算马/象目标。直线阻挡和炮架需要扫描，位运算只有经过实际指令计数才知道是否更快，并在 ROM 预算内。
 2. **内存管理**  
-   复用内存空间存储当前棋局、历史得分表和搜索路径，避免频繁分配/释放内存。例如，使用循环队列缓存最近的移动历史。
+   复用固定缓冲、搜索栈、着法列表和置换表，避免动态分配；6502 没有现代堆，溢出、覆盖、bank switching 都是正确性问题。循环队列/历史表要有大小上限，不能按现代 C 运行时假设可用内存。
+3. **按帧协作与输入响应**
+   CPU 与 PPU 必须同步：程序在 VBlank 更新 VRAM/OAM，不能在渲染期间随意写入 PPU 寄存器。AI 搜索可切成小任务，在帧间或限定周期内推进，并保持“玩家可取消/等待”的界面状态；DMA 仍会暂停 CPU，不能把它宣传成异步 AI。最坏情况下仍要有时间上限和降级策略。
 
-3. **异步计算**  
-   利用NES的DMA（直接内存访问）技术，在渲染画面的同时后台计算下一步，减少玩家等待时间。
+### 七、TXC 还原案例与本文原型的边界
 
-### 七、案例分析：NES象棋游戏的典型实现
-以某款NES象棋游戏为例，其AI系统可能包含以下模块：
-- **移动生成器**：遍历所有棋子，生成合法移动列表。  
-- **评估器**：计算当前局面得分，考虑子力、位置、威胁等因素。  
-- **搜索器**：使用Alpha-Beta剪枝递归搜索，深度4层，结合历史启发式排序。  
-- **界面控制器**：处理玩家输入，更新棋盘显示，并调用AI模块生成响应。
+TXC 项目的公开记录提供了一个比“某款游戏可能如此”更可核对的案例：迭代加深 + Alpha-Beta、主变化优先、杀手着法、选择性延伸、增量评估，并用现代 C 程序和 py65 执行原始子程序做差分测试。但它是**社区还原**，不等同于拿到了原作者源码；README 里的测试数、深度范围和 14 局小样本都不能外推为 NES 原机性能、所有局面等价或 2026 年任何商业产品的通用实现。
 
-在实际运行中，该AI可能每秒评估约10,000个局面（搜索深度4层时），通过优化可在NES硬件上流畅运行，提供接近人类中级水平的对弈体验。
+因此，下文 Python 程序是**用于讲解搜索/评估/规则的教学原型**，不是上述 ROM 的复刻，也不声称运行在 NES 上。上一版把“每秒约 10,000 局面”等数字写成 NES 实测、用“异步 DMA”解释后台计算，并称深度 4 搜索“接近人类中级”，这些都没有证据，已删除或限定。下面给出可验证的修复：完整合法着法/将军判断、将帅照面、未将军时的困毙判负、无合法着法终止、评估符号和开局深度为 0 的 bug；并附上能在普通 Python 上运行的小测试。
 
 ### 八、总结
-NES象棋游戏的AI设计是算法优化与硬件限制博弈的产物。通过Minimax算法、Alpha-Beta剪枝、启发式评估函数和位操作优化，开发者在有限资源下实现了高效决策。尽管受限于硬件性能，其设计思想（如规则硬编码、搜索剪枝）为后续棋类AI发展奠定了基础，也为现代游戏在资源约束下的智能系统设计提供了借鉴。
+NES 象棋 AI 的核心是在严格周期/RAM/ROM 约束下组合合法着法生成、搜索排序、评估和界面时间管理。可靠的做法是先把规则与终止条件做对，再用可复现的节点/时间预算优化，并用差分或基准局面验证；不要把未核实的性能倍数、刻意模糊的“典型实现”或对个别项目的社区还原说成所有 NES 游戏的既成事实。
 
 ## 代码实现参考
 
@@ -390,9 +383,62 @@ class ChineseChess:
                     black_king_exists = True
         
         return not red_king_exists or not black_king_exists
-    
+
+    def find_king(self, side):
+        target = RED_KING if side == RED else BLACK_KING
+        for row in range(BOARD_ROWS):
+            for col in range(BOARD_COLS):
+                if self.board[row][col] == target:
+                    return row, col
+        return None
+
+    def kings_facing(self):
+        """将帅同列且中间无子时，形成“照面”，走子后造成该局面非法。"""
+        red = self.find_king(RED)
+        black = self.find_king(BLACK)
+        if red is None or black is None or red[1] != black[1]:
+            return False
+        lo, hi = sorted((red[0], black[0]))
+        return all(self.board[row][red[1]] == EMPTY for row in range(lo + 1, hi))
+
+    def square_attacked(self, row, col, by_red):
+        """判断(row,col)是否被by_red伪合法着法攻击；将帅照面另行检查。"""
+        for r in range(BOARD_ROWS):
+            for c in range(BOARD_COLS):
+                piece = self.board[r][c]
+                if piece == EMPTY or (piece > 0) != by_red:
+                    continue
+                if (row, col) in self.get_valid_moves(r, c):
+                    return True
+        return False
+
+    def is_in_check(self, side):
+        king = self.find_king(side)
+        if king is None:
+            return True
+        if self.kings_facing():
+            return True
+        return self.square_attacked(king[0], king[1], by_red=(side == BLACK))
+
+    def is_legal_move(self, from_row, from_col, to_row, to_col, side):
+        coords = (from_row, from_col, to_row, to_col)
+        if any(not isinstance(v, int) for v in coords):
+            return False
+        if not (0 <= from_row < BOARD_ROWS and 0 <= to_row < BOARD_ROWS and
+                0 <= from_col < BOARD_COLS and 0 <= to_col < BOARD_COLS):
+            return False
+        piece = self.board[from_row][from_col]
+        if piece * side <= 0:
+            return False
+        if (to_row, to_col) not in self.get_valid_moves(from_row, from_col):
+            return False
+        # 试走-检查己方是否被将军-撤销；不依赖 minimax 的深度。
+        self.make_move(from_row, from_col, to_row, to_col)
+        legal = not self.is_in_check(side)
+        self.undo_move()
+        return legal
     def get_all_valid_moves(self, player):
-        # 获取当前玩家的所有合法移动
+        # 仅生成伪合法着法（形状/阻挡/吃子方），不含“走后不能送将”。
         moves = []
         for row in range(BOARD_ROWS):
             for col in range(BOARD_COLS):
@@ -401,17 +447,26 @@ class ChineseChess:
                     for to_row, to_col in valid_moves:
                         moves.append((row, col, to_row, to_col))
         return moves
+
+    def get_all_legal_moves(self, player):
+        return [move for move in self.get_all_valid_moves(player)
+                if self.is_legal_move(*move, side=player)]
     
     def minimax(self, depth, maximizing_player, alpha, beta):
-        # Minimax算法实现，带Alpha-Beta剪枝
-        if depth == 0 or self.is_game_over():
+        MATE_SCORE = 100000.0
+        # 将帅被吃（终局）优先于深度判断；合法着法下更常见的是无着可走。
+        if self.is_game_over():
+            return (-MATE_SCORE if self.find_king(RED) is None else MATE_SCORE), None
+        if depth == 0:
             return self.evaluate_position(), None
-        
+
         if maximizing_player:
             max_score = float('-inf')
             best_move = None
-            moves = self.get_all_valid_moves(RED)
-            random.shuffle(moves)  # 随机打乱顺序，增加变化性
+            moves = self.get_all_legal_moves(RED)
+            if not moves:  # 中国象棋中无合法着法的一方（将死或困毙）负
+                return -MATE_SCORE, None
+            random.shuffle(moves)  # 同分变化；不是完备的着法排序
             
             for move in moves:
                 from_row, from_col, to_row, to_col = move
@@ -431,8 +486,10 @@ class ChineseChess:
         else:
             min_score = float('inf')
             best_move = None
-            moves = self.get_all_valid_moves(BLACK)
-            random.shuffle(moves)  # 随机打乱顺序，增加变化性
+            moves = self.get_all_legal_moves(BLACK)
+            if not moves:
+                return MATE_SCORE, None
+            random.shuffle(moves)
             
             for move in moves:
                 from_row, from_col, to_row, to_col = move
@@ -454,11 +511,9 @@ class ChineseChess:
         # 获取电脑的最佳移动
         start_time = time.time()
         
-        # 根据难度调整搜索深度
-        if len(self.move_history) < 10:  # 开局阶段
-            depth = min(self.search_depth - 1, 2)  # 开局减少计算量
-        else:
-            depth = self.search_depth
+        # 始终至少搜 1 层；minimax 的 depth=0 只评估并返回 best_move=None，
+        # 原实现开头“深度-1”会让难度 1/2 的电脑直接没有着法。
+        depth = max(1, self.search_depth)
         
         if self.current_player == RED:
             _, best_move = self.minimax(depth, True, float('-inf'), float('inf'))
@@ -519,10 +574,17 @@ class ChineseChess:
 def play_game():
     game = ChineseChess()
     game.set_difficulty(3)  # 中等难度
-    
-    while not game.is_game_over():
+
+    while True:
+        # 比“将帅被吃”更早遇到的是将死/困毙：轮到走棋的一方没有合法着法。
+        # 中国象棋中困毙也判负，不能把它当作无胜负而继续询问输入。
+        if game.is_game_over() or not game.get_all_legal_moves(game.current_player):
+            winner = "红方" if game.current_player == BLACK else "黑方"
+            print(f"{winner}获胜！")
+            break
+
         game.print_board()
-        
+
         if game.current_player == RED:
             print("轮到红方（玩家）")
             while True:
@@ -531,16 +593,19 @@ def play_game():
                     from_col = int(input("请输入起始列 (0-8): "))
                     to_row = int(input("请输入目标行 (0-9): "))
                     to_col = int(input("请输入目标列 (0-8): "))
-                    
+
+                    if not (0 <= from_row < BOARD_ROWS and 0 <= to_row < BOARD_ROWS and
+                            0 <= from_col < BOARD_COLS and 0 <= to_col < BOARD_COLS):
+                        print("坐标超出范围")
+                        continue
                     if game.board[from_row][from_col] <= 0:
                         print("请选择红方棋子")
                         continue
-                    
-                    valid_moves = game.get_valid_moves(from_row, from_col)
-                    if (to_row, to_col) not in valid_moves:
-                        print("无效的移动")
+
+                    if not game.is_legal_move(from_row, from_col, to_row, to_col, RED):
+                        print("无效的移动（含不能送将/照面）")
                         continue
-                    
+
                     game.make_move(from_row, from_col, to_row, to_col)
                     break
                 except (ValueError, IndexError):
@@ -555,12 +620,8 @@ def play_game():
             else:
                 print("电脑没有合法移动，游戏结束")
                 break
-    
+
     game.print_board()
-    if game.current_player == RED:
-        print("黑方获胜！")
-    else:
-        print("红方获胜！")
 
 if __name__ == "__main__":
     play_game()    
@@ -570,46 +631,37 @@ if __name__ == "__main__":
 
 ### 代码优化
 
-#### 分数评估优化
+#### 修正后的评估函数
 
-0. 问题重述  
-当前 `evaluate_position` 只考虑棋子基础价值和过河兵加分，评估过于粗糙，不能准确反映真实局势。
+原优化版有两个明确错误：
 
-1. 关键点分析  
-- 仅用棋子价值+过河兵，忽略了棋子位置、活跃度、保护、威胁、将帅安全等重要因素。
-- 评估函数越丰富，AI决策越“像人”。
+- 把“上下左右相邻的同色棋子”当成“被保护”，既不是实际攻击/保护关系，又会奖励互相堵路的摆放；还强制每枚棋子都参与，评估噪声和计算量都上升。
+- 黑方将帅被相邻敌方棋子威胁时计算 `score -= -20`，实际变成 **+20**，与“红方为正、黑方为负”的评估符号相反。正确做法是统一用红方视角：红方被将军扣分，黑方被将军加分，且“被将军”要由完整攻击生成判断，不能只看相邻一格。
 
-2. 优化方向  
-- 位置分：不同棋子在不同位置有不同价值（如马在中路更灵活，车在底线更安全）。
-- 保护分：己方棋子被己方保护加分。
-- 威胁分：己方棋子威胁对方棋子加分。
-- 将帅安全分：将/帅暴露或被威胁扣分。
-- 兵线分：兵/卒推进越深加分。
-- 活跃度分：可走步数越多加分。
-
-3. 推荐优化实现（简化版，易于理解和扩展）
+下面是修正的教学版评估：保留子力、过河兵/位置表和伪合法机动性，去掉错误的相邻保护分，用真实的 `is_in_check` 判断双方是否被将军。它仍未包含所有战术知识、残局库或重复局面判和，位置表也只是未经训练的手写权重；评估调用会生成攻击着法，nodes/s 比简化版低，真实引擎应缓存攻击/增量子力或做更高效的增量评估。
 
 ```python
+PAWN_POSITION_BONUS = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [5, 5, 5, 5, 10, 5, 5, 5, 5],
+    [4, 4, 8, 8, 10, 8, 8, 4, 4],
+    [3, 3, 6, 6, 10, 6, 6, 3, 3],
+    [2, 2, 4, 4, 10, 4, 4, 2, 2],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+]
+
 def evaluate_position(self):
     score = 0
-    # 位置分模板（可细化）
-    PAWN_POSITION_BONUS = [
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [5, 5, 5, 5, 10, 5, 5, 5, 5],
-        [4, 4, 8, 8, 10, 8, 8, 4, 4],
-        [3, 3, 6, 6, 10, 6, 6, 3, 3],
-        [2, 2, 4, 4, 10, 4, 4, 2, 2],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ]
     for row in range(BOARD_ROWS):
         for col in range(BOARD_COLS):
             piece = self.board[row][col]
+            if piece == EMPTY:
+                continue
             score += PIECE_VALUES[piece]
-            # 过河兵加分+位置分
             if piece == RED_PAWN:
                 if row <= 4:
                     score += 50
@@ -617,26 +669,98 @@ def evaluate_position(self):
             elif piece == BLACK_PAWN:
                 if row >= 5:
                     score -= 50
-                score -= PAWN_POSITION_BONUS[9-row][col]  # 黑方兵位置分镜像
-            # 简单保护分
-            if piece != EMPTY:
-                for dr, dc in [(-1,0),(1,0),(0,-1),(0,1)]:
-                    nr, nc = row+dr, col+dc
-                    if 0<=nr<BOARD_ROWS and 0<=nc<BOARD_COLS:
-                        neighbor = self.board[nr][nc]
-                        if piece*neighbor > 0:  # 同方保护
-                            score += 2 if piece > 0 else -2
-            # 活跃度分
-            if piece != EMPTY:
-                moves = self.get_valid_moves(row, col)
-                score += len(moves) if piece > 0 else -len(moves)
-            # 将帅安全（被对方威胁扣分，简化版）
-            if abs(piece) == RED_KING or abs(piece) == BLACK_KING:
-                for dr, dc in [(-1,0),(1,0),(0,-1),(0,1)]:
-                    nr, nc = row+dr, col+dc
-                    if 0<=nr<BOARD_ROWS and 0<=nc<BOARD_COLS:
-                        neighbor = self.board[nr][nc]
-                        if piece*neighbor < 0 and neighbor != EMPTY:
-                            score -= 20 if piece > 0 else -20
+                score -= PAWN_POSITION_BONUS[9 - row][col]
+
+            # 机动性仍用伪合法着法，未计“走完是否被将军”；
+            # 它只是特征，不应与完整搜索的胜负判断混淆。
+            mobility = len(self.get_valid_moves(row, col))
+            score += mobility if piece > 0 else -mobility
+
+    # 红方为正、黑方为负：被将军的一方应受损。
+    if self.is_in_check(RED):
+        score -= 80
+    if self.is_in_check(BLACK):
+        score += 80
     return score
 ```
+
+#### 可运行的自检测试
+
+把上面两个代码块合并执行，或把评估函数放进类中。用临时脚本/交互式解释器跑下面的测试；`clear` 会清空棋盘以便精确控制单个规则。覆盖：初始合法着法数、开局低难度搜索、将帅照面/送将、将帅安全符号、无着可走的将死判定。
+
+```python
+def clear_board(game):
+    game.board = [[EMPTY for _ in range(BOARD_COLS)] for _ in range(BOARD_ROWS)]
+    game.move_history.clear()
+    game.current_player = RED
+
+def run_self_tests():
+    # 评估函数在本文里是后加的顶层函数；在类上挂回，模拟粘贴进类后的效果。
+    ChineseChess.evaluate_position = evaluate_position
+
+    # 1) 初始局面按完整合法着法应为 44 步。
+    g = ChineseChess()
+    assert len(g.get_all_legal_moves(RED)) == 44, len(g.get_all_legal_moves(RED))
+    assert set(g.get_valid_moves(9, 1)) == {(7, 0), (7, 2)}  # 马腿/象位阻挡
+
+    # 2) 难度 1 在开局也必须返回一个合法着法（原实现深度会变成 0）。
+    g = ChineseChess()
+    g.set_difficulty(1)
+    move = g.get_computer_move()
+    assert move in g.get_all_legal_moves(RED), move
+
+    # 3) 红车离开阻挡列后，将帅照面，着法非法。
+    g = ChineseChess()
+    clear_board(g)
+    g.board[9][4] = RED_KING
+    g.board[0][4] = BLACK_KING
+    g.board[5][4] = RED_CHARIOT
+    assert not g.is_legal_move(5, 4, 5, 3, RED)
+
+    # 4) 送将非法，但沿原列继续挡车合法。
+    g = ChineseChess()
+    clear_board(g)
+    g.board[9][4] = RED_KING
+    g.board[0][3] = BLACK_KING
+    g.board[0][4] = BLACK_CHARIOT
+    g.board[5][4] = RED_CHARIOT
+    assert not g.is_legal_move(5, 4, 5, 3, RED)  # 黑车直照红帅
+    assert g.is_legal_move(5, 4, 4, 4, RED)
+
+    # 5) 黑方被将军应对红方评估加分，而不是原符号 bug 的减分。
+    g = ChineseChess()
+    clear_board(g)
+    g.board[9][4] = RED_KING
+    g.board[0][4] = BLACK_KING
+    g.board[5][0] = RED_CHARIOT
+    safe = evaluate_position(g)
+    g.board[5][0] = EMPTY
+    g.board[5][4] = RED_CHARIOT  # 挡住将帅照面，同时将军黑方
+    assert g.is_in_check(BLACK)
+    assert evaluate_position(g) > safe
+
+    # 6) 黑方无合法着法时应判负（将死/困毙），minimax 返回红胜终端分。
+    g = ChineseChess()
+    clear_board(g)
+    g.board[9][4] = RED_KING
+    g.board[5][4] = RED_PAWN       # 阻止将帅照面
+    g.board[0][4] = BLACK_KING
+    g.board[0][0] = RED_CHARIOT    # 横线将军并控(0,3)/(0,5)
+    g.board[1][0] = RED_CHARIOT    # 控(1,3)/(1,4)/(1,5)
+    g.current_player = BLACK
+    assert g.get_all_legal_moves(BLACK) == []
+    score, move = g.minimax(2, False, float("-inf"), float("inf"))
+    assert score == 100000.0 and move is None, (score, move)
+
+run_self_tests()
+print("all self-tests passed")
+```
+
+这些测试证明的是上述教学实现的规则一致性，不是棋力或 NES 性能。实际对局仍需补充重复局面/长将规则、着法计时/异步搜索、置换表正确性、更多开局/残局回归和固定深度节点数统计；若做 ROM 还原，应以合法局面差分输出为准，不能只比较几个主变化着法。
+
+### 核对来源与相关阅读
+
+**截至 2026-12 核对**：[NESdev CPU](https://www.nesdev.org/wiki/CPU)、[CPU 内存映射](https://www.nesdev.org/wiki/CPU_memory_map)、[DMA](https://www.nesdev.org/wiki/DMA)、[PPU OAM](https://www.nesdev.org/wiki/PPU_OAM)、[世界象棋规则（WXF）](https://www.wxf-xiangqi.org/images/wxf-rules/2018_World_XiangQi_Rules_English2018.pdf)、[TXC Famicom 象棋引擎还原项目](https://github.com/eric-wen-dev-it/txc-chess-engine)。NESdev 页面可能对自动抓取返回 403，链接供浏览器核对；具体硬件/规则以所用地区和竞赛版本为准。
+
+- [AI 应用评估与可观测性](/posts/reading/note/quesiton/ai-observability-evaluation/)
+- [LLM Agent 工具调用机制](/posts/reading/note/quesiton/llm-agent-tool-calling/)

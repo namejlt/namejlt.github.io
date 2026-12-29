@@ -1,6 +1,7 @@
 ---
 title: "评论系统设计"
 date: 2025-08-26T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/实践/设计"]
@@ -10,6 +11,8 @@ tags: ["设计"]
 ## 评论系统设计
 
 本文要设计一个评论系统，参考“大众点评”的实现。
+
+> **审校提示（截至 2026-12 核对）**：原文的分层、读写分离和缓存思路仍然成立；但“提交数据库后在 goroutine 里发 MQ / 清缓存”、把审核状态当作单一布尔值、以及只按热度值做分页，都不足以支撑可恢复的一致性。下文的技术选型和实现细节，以文末“工程审校与补强”为准。
 
 ### **1. 核心挑战分析 (Core Challenges)**
 
@@ -419,3 +422,112 @@ func isSpam(content string) bool {
 4.  **最终一致性 (Eventual Consistency):** 通过消息队列实现数据的异步同步，接受读写路径之间短暂的数据不一致，以换取系统整体的高性能和高可用性。
 
 这套架构不仅能满足大众点评级别的海量评论需求，而且具备良好的可扩展性和容错能力，可以作为构建任何大规模、高并发系统的通用范本。
+
+## 工程审校与补强（截至 2026-12 核对）
+
+原稿最有价值的部分是将**写主库、复杂读查询、异步审核/同步、热点缓存**分开。真正落地时，一致性边界要再明确一层：MySQL 中的评论聚合是事实来源，Elasticsearch 和 Redis 都是可重建的派生视图；派生视图可以延迟，但已经展示的内容必须可撤回，计数的重试不能多算。
+
+### 1. 写路径：Outbox 代替“事务提交后异步发消息”
+
+原稿第 4 节在 `repo.Create` 成功后启动 goroutine 发布 Kafka，并另起 goroutine 删除缓存。两个动作都可能丢失：进程在提交后崩溃，或 Kafka/Redis 短暂不可用，评论已经提交却没有同步或失效任务。数据库提交与 MQ 发布不是同一个原子操作，重试也不能靠内存 goroutine 保底。
+
+推荐把“评论变更 + 待发布事件”放进同一个分片上的本地事务：
+
+```sql
+CREATE TABLE comment_outbox (
+  event_id          BIGINT UNSIGNED NOT NULL,
+  aggregate_id      BIGINT UNSIGNED NOT NULL,
+  aggregate_version INT UNSIGNED NOT NULL,
+  event_type        VARCHAR(32) NOT NULL, -- created / edited / hidden / deleted
+  payload           JSON NOT NULL,
+  created_at        DATETIME(3) NOT NULL,
+  published_at      DATETIME(3) NULL,
+  PRIMARY KEY (event_id),
+  KEY idx_unpublished (published_at, created_at)
+) ENGINE=InnoDB;
+```
+
+业务事务提交 `comment`、计数变更任务和 `comment_outbox`；独立 relay 按主键顺序拉取未发布行，至少一次投递到 Kafka，收到 Broker 确认后再回写 `published_at`。投递成功但回写失败会重复发布，这是允许的，因此消费者必须幂等。表膨胀时按时间归档已发布行；告警看未发布最老事件的年龄，而不是只看队列长度。Debezium 的 [Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html) 支持从 outbox 表捕获变更，可用于替代自研 relay；也可以保留自研扫描器，但必须有行锁、租约或单分片串行化，避免多个 relay 重复抢占同一批次。
+
+发布到 Kafka 的键使用 `subject_id`，只保证该主题分区内的追加顺序，不保证全局顺序；消费者仍按 `aggregate_version` 丢弃旧事件。审核任务和 ES 同步应各有消费者组，不能因为一个消费组已提交位点就推断另一个也成功了。
+
+### 2. 审核状态机和可见性
+
+单字段 `status` 无法同时表达“用户删除”“平台隐藏”“审核中”“审核驳回”“编辑后重审”。建议把**发布状态**与**审核任务状态**分开：
+
+| 维度 | 状态示例 | 对公开读的影响 |
+| --- | --- | --- |
+| 发布状态 | `PENDING`、`PUBLISHED`、`DELETED` | 只有 `PUBLISHED` 进入公开列表 |
+| 审核状态 | `QUEUED`、`APPROVING`、`APPROVED`、`REJECTED` | 编辑后回到 `QUEUED`，旧版立即不可见 |
+| 平台动作 | `HIDDEN`、`SHADOWED`、`RESTORED` | 平台动作优先于用户的普通编辑 |
+
+状态更新采用条件写：`UPDATE ... SET status=?, version=version+1 WHERE comment_id=? AND version=?`，影响行数为 0 时读取最新状态重试。机器审核结果必须带回 `comment_id + version`，旧版本的 `APPROVED` 不能覆盖用户刚提交的新版。图片、视频先经预签名 URL 直传对象存储，由存储回调确认对象已落地，再提交评论；服务端校验 MIME、大小、解码结果，剥离 EXIF 等元数据，异步做病毒和内容扫描。
+
+默认建议“先审后发”：普通用户新评论返回 `202 Accepted` 和 `comment_id`，前端展示“审核中”；可信老用户可以在命中低风险规则后先发后审，但平台仍可秒级隐藏。审核服务故障时应进入积压队列或转人工，不能把“调用超时”解释为审核通过。用户编辑同样产生新版本并重新审核，历史版本保留在审计表，不把正文直接覆盖到不可追溯。
+
+### 3. 幂等、防刷与计数
+
+仅靠 `trade_token` 式的“先检查、后删除”会在进程崩溃时丢请求，也会在并发重试时把同一个 token 消费两次。创建接口应要求客户端生成高熵 `Idempotency-Key`，在评论所在的同一分片保存：
+
+```sql
+CREATE TABLE comment_idempotency (
+  user_id      BIGINT UNSIGNED NOT NULL,
+  idem_key     VARCHAR(64) NOT NULL,
+  request_hash BINARY(32) NOT NULL,
+  comment_id   BIGINT UNSIGNED NULL,
+  state        TINYINT NOT NULL, -- 0 处理中，1 已完成
+  created_at   DATETIME(3) NOT NULL,
+  PRIMARY KEY (user_id, idem_key),
+  UNIQUE KEY uk_comment_id (comment_id)
+) ENGINE=InnoDB;
+```
+
+同一 `Idempotency-Key`、同一请求摘要的并发请求只能有一个插入成功，其余等待或返回同一 `comment_id`；同 key 但请求摘要不同返回 `409 Conflict`。接口返回的不是“消费了 token”，而是“这笔业务已经产生了哪个结果”。响应丢失后的重试能拿回同一个评论，不会生成第二条。
+
+防刷至少分四层，不能只靠一个按 IP 的 Redis 计数器：
+
+1. **身份和权限**：`user_id` 从登录态获取，不能信任请求体；校验用户是否被禁言、是否已购买/到店（若业务要求）、是否能回复该评论。
+2. **频率和成本**：网关按账号、设备、IP 前缀做令牌桶；服务层按 `user_id + subject_id` 控制短时重复，按用户风险等级决定验证码、人工审核或直接拒绝。NAT 后很多用户共享出口 IP，IP 限额只能作为粗粒度保护。
+3. **内容与关系**：正文规范化和摘要去重（例如 10 分钟内同用户同对象同文本只保留一条）、链接/联系方式数量、图片感知哈希、新账号信誉、商家关联关系和团伙图。垃圾内容对抗规则需要版本化、回放和误伤申诉，不能把单一关键词表当最终判决。
+4. **写入保护**：对热点商家使用每对象队列和公平调度，避免一个商家刷满全部 worker；对突发洪水返回 `429` 和 `Retry-After`；把审核重试与用户发布限流分开，避免审核积压重试继续放大流量。
+
+点赞是关系数据，不是可以随意 `INCR` 的缓存数字。建立 `(comment_id, user_id)` 唯一记录，在一个本地事务中插入/删除关系并更新计数，再经 outbox 同步 ES/Redis。重复消息只重放唯一键，不重复加一；展示层可缓存近似值，但后台校正必须能从关系表重算。回复数同理，删除回复时按有效子回复数重算或幂等扣减，禁止在“请求成功但响应超时”时直接扣两次。
+
+### 4. 排序、游标与 Elasticsearch 可见性
+
+`sort_by=hotness` 时只按 `hotness_score` 排序，同分记录顺序不稳定，翻页会漏/重。热度应使用可解释、可重算的公式，例如 `score = w1*log1p(like_count) + w2*log1p(reply_count) + w3*rating_component - w4*age_hours`，权重和反作弊参数随索引版本发布。先按时间窗口召回，再按分数排序；不要把实时全量重算塞进用户请求。
+
+分页使用键集游标而不是深 `offset`：时间排序以 `(created_at, comment_id)` 为游标；Elasticsearch 中使用 [Point in Time 与 `search_after`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time) 固定一次查询视图，响应里返回下一页游标。点赞/审核状态变化导致排序变化时，允许刷新游标重新查，但要保证同一游标内不因重复/漏项而无法继续。Redis `/` 的集合缓存键要包含 `subject_type + subject_id + sort + filter + 索引版本 + 第一页游标`，原稿示例的 `comments:shop_456:hot:1` 漏掉了筛选和版本，筛选页会错误复用未筛选结果。
+
+Elasticsearch 是近实时检索，不是每次写入后立即对搜索可见；按 ID 的实时 GET 与搜索可见性是两套语义。写同步至少要做到：
+
+- 以 `comment_id` 作为 ES 文档 `_id`，在文档中保存 `version`、`visibility`、`updated_at`；消费 `edited/deleted/hidden` 事件时也更新文档或写入删除墓碑。不要只同步 `APPROVED` 后对后续删除不作处理。
+- 用外部版本或先读后条件写，阻止 Kafka 重投和重分区使旧版本覆盖新版本；若使用 `version_type=external`，版本必须由业务单调生成，不能用处理时间。
+- 创建成功后的“我的评论”从主库/本地乐观状态回显，不能假设立刻能在 ES 搜到；搜索索引落后时返回可用页面而不是空页。后台定时对账：SQL 已发布数量/版本与 ES 文档数/版本对比，按主键重建别名索引，再原子切别名。
+- 删除/封禁走单独的撤回链路，不等待重建全量索引。审核驳回和平台隐藏事件优先于普通同步，并通过读侧拦截保证缓存里的旧正文不会继续展示。
+
+### 5. 缓存、降级与参数边界
+
+缓存采用 Cache-Aside 时，写路径的正确顺序是“先提交主库，再通过 outbox 失效缓存”，读路径未命中时回源、回填并设置 TTL。仍有经典竞态：读请求在提交前读到旧值，写请求删缓存后，读请求又把旧值回填。实践上用版本化值（缓存内容带 `version`，回填只允许不比现有版本旧）、短 TTL、删除后再延迟一次失效三者组合；对撤回类内容优先用读侧可见性判断兜底。Redis 官方对 [Cache-Aside 的失效与回填](https://redis.io/docs/latest/develop/use-cases/cache-aside/java-jedis/) 有实现示例，但版本条件是应用层必须补的部分。
+
+建议的起点是：首页列表 TTL 30–120 秒并加 10% 随机抖动；低风险详情 5–30 分钟；评论详情可短于列表。负缓存只对确认不存在保留 30–60 秒，避免新建后立刻被旧负缓存挡住。热点 key 用一个进程内 `singleflight` 合并回源，跨实例再加分片锁或逻辑过期；逻辑过期要让请求返回旧值并异步刷新，不能所有请求一起等锁。Redis 故障时，读路径降级到主库的小页查询或直接返回已有静态片段；写路径继续保证主库提交，不让缓存故障反向拖垮主库。
+
+限流参数必须压测后确定：给普通用户、可信用户、商家运营、匿名读分别配置 QPS/并发和突发桶；对 `subject_id` 增加每对象并发上限；把 429、审核排队时长、ES 积压和 outbox 最老事件年龄做成仪表盘。99.99% 是组合可用性目标，需按关键路径分别计算预算，不能因为“有 MQ”就宣称达到。缓存、ES、审核、MQ 任一不可用时，要有明确的降级文案和恢复流程。
+
+### 6. 可操作验证清单
+
+1. 对同一 `(user_id, Idempotency-Key)` 并发发起 20 个创建请求：只出现一条有效评论，其余请求拿到同一 `comment_id` 或明确的处理中状态；用不同正文复用同一 key 返回冲突。
+2. 在事务提交后、relay 运行前杀掉进程：恢复后事件仍被发布；人为重复投递 10 次，ES 文档只有最终版本，计数不增加。
+3. 评论版本 v1 审核通过后立刻编辑为 v2，再投递 v1 的审核回调：v2 仍为 `PENDING`，不会出现 v1 通过后覆盖公开。
+4. 对一条已缓存评论执行平台隐藏，检查 API、列表页和搜索页都不再返回正文；再重建 Redis/ES，结论不变。
+5. 对最热商家做 10 倍突发读：验证单飞回源、热点缓存和限流；对深页请求验证使用游标后无重复、无长期漏项。
+6. 每天对账：已发布评论数、点赞关系数与缓存/ES 数值偏差在可解释范围内；outbox 未发布最老年龄、ES lag、审核队列 age、429 比例均设告警。
+
+### 7. 参考资料
+
+- [Debezium：Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html)
+- [Elasticsearch：Refresh 参数与近实时搜索](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter)
+- [Elasticsearch：Get a document by id（实时 GET 与搜索可见性的区别）](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get)
+- [Elasticsearch：Open Point in Time](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time)
+- [Redis：Cache-Aside 与失效回填示例](https://redis.io/docs/latest/develop/use-cases/cache-aside/java-jedis/)
+- [PostgreSQL：事务隔离](https://www.postgresql.org/docs/current/transaction-iso.html)

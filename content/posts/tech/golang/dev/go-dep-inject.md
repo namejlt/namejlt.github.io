@@ -1,209 +1,302 @@
 ---
 title: "golang依赖注入实践"
 date: 2025-07-04T17:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 featured: false
 categories: ["技术/golang/开发"]
 tags: ["golang"]
 ---
-## Golang 依赖注入详解，深入解析 Google/Wire
 
-在软件工程中，**依赖注入 (Dependency Injection, DI)** 是一种重要的设计模式，其核心思想是解耦组件之间的依赖关系。一个对象的依赖不再由其内部创建，而是由外部实体“注入”。这种控制反转 (Inversion of Control, IoC) 的模式可以显著提高代码的模块化、可测试性和可维护性。
+## Golang 依赖注入实践：从构造函数到 Google Wire
 
-本文将详细讲解 Golang 中的依赖注入，深入分析 Google 开源的依赖注入工具 `github.com/google/wire` 的核心实现，并提供在 Golang 项目中进行依赖注入开发的实践指导。
+> 版本基线（截至 2026-12 核对）：Go 1.27 工具链；Google Wire 仓库最新标签为 v0.7.0。Wire 是编译期代码生成器，不是运行时反射容器；生成的代码是普通 Go 代码。本文示例使用 `github.com/google/wire v0.7.0`，命令中的 `@latest` 会随上游发布变化。
 
-### Golang 中的依赖注入
+依赖注入（Dependency Injection，DI）的核心不是“少写几个 `new`”，而是把对象的创建和对象之间的依赖关系从业务逻辑中分离出来。调用方只声明“我需要什么接口”，由启动入口或代码生成器决定“用哪个实现、按什么顺序创建”。在 Go 中，最自然的方式是构造函数注入；当对象图变大时，再用 Wire 生成组装代码。
 
-在 Golang 中，依赖注入通常不依赖于大型、复杂的框架，而是通过语言自身的特性来实现。其核心在于**面向接口编程**和**构造函数注入**。
+## 一、先理解依赖注入解决什么问题
 
-#### 核心原则
-
-1.  **高层模块不应该依赖于低层模块，两者都应该依赖于抽象。**
-2.  **抽象不应该依赖于具体实现，具体实现应该依赖于抽象。**
-
-在 Go 语言中，"抽象" 通常由接口 (interface) 来体现。
-
-#### 依赖注入的优势
-
-  * **解耦 (Decoupling):** 组件之间不直接依赖具体实现，而是依赖接口。这使得替换实现变得容易，例如在测试中使用模拟 (mock) 对象替换真实的数据库连接。
-  * **可测试性 (Testability):** 由于依赖可以被轻松替换，为组件编写单元测试变得非常简单。我们可以注入模拟的依赖项来隔离被测试的单元。
-  * **可维护性 (Maintainability):** 代码的依赖关系更加清晰，易于理解和重构。当需要修改某个组件的实现时，不会影响到依赖于其抽象的其他组件。
-  * **灵活性 (Flexibility):** 更容易在不同的环境中配置和组装应用程序的组件。
-
-#### Golang 中的常见依赖注入模式
-
-最常用且最符合 Go 语言风格的模式是**构造函数注入 (Constructor Injection)**。
+假设有一个 `Notifier`，它需要发送消息。最直接的写法是：
 
 ```go
-// 定义一个抽象（接口）
+type Notifier struct {
+    sms *SMSService
+}
+
+func NewNotifier() *Notifier {
+    return &Notifier{sms: &SMSService{}}
+}
+```
+
+这段代码把 `Notifier` 和 `SMSService` 的具体实现绑死了。单元测试时无法替换短信服务；将来增加邮件、企业微信渠道，只能修改 `Notifier` 内部。构造函数注入把它改成：
+
+```go
 type MessageService interface {
     Send(msg string) error
 }
 
-// 定义一个具体实现
-type SMSService struct {
-    // ... 可能有一些配置，如 API key 等
-}
-
-func (s *SMSService) Send(msg string) error {
-    fmt.Printf("Sending SMS: %s\n", msg)
-    return nil
-}
-
-// 定义一个依赖于 MessageService 的高层模块
 type Notifier struct {
     service MessageService
 }
 
-// 通过构造函数注入依赖
+func NewNotifier(service MessageService) *Notifier {
+    return &Notifier{service: service}
+}
+```
+
+`Notifier` 只依赖 `MessageService` 抽象，具体实现由 `main` 或注入器传入。这样带来四个直接收益：
+
+- **可测试**：测试可以传入内存实现、假实现或带断言的服务；
+- **可替换**：短信、邮件、消息队列等实现可以按环境选择；
+- **依赖显式**：构造函数的参数列表就是组件依赖清单；
+- **生命周期清晰**：谁创建、谁关闭、初始化失败如何返回，都由组装层统一处理。
+
+但 DI 也有边界：不是所有东西都值得抽象成接口。只有一个实现、没有替换需求、也没有测试隔离需求时，直接依赖具体类型通常更简单。接口应该由调用方定义或由稳定的业务契约定义，不要为了“将来可能换实现”预先制造大量单方法接口。
+
+## 二、手写构造函数注入：最小可运行例子
+
+先不引入任何第三方库，写一个能运行的手动组装版本。目录如下：
+
+```text
+di-manual/
+├── go.mod
+├── main.go
+├── notifier.go
+└── sms.go
+```
+
+`go.mod`：
+
+```go
+module example.com/di-manual
+
+go 1.27
+```
+
+`notifier.go`：
+
+```go
+package main
+
+import "fmt"
+
+type MessageService interface {
+    Send(msg string) error
+}
+
+type Notifier struct {
+    service MessageService
+}
+
 func NewNotifier(service MessageService) *Notifier {
     return &Notifier{service: service}
 }
 
-func (n *Notifier) SendNotification(message string) error {
-    return n.service.Send(message)
+func (n *Notifier) Notify(msg string) error {
+    if err := n.service.Send(msg); err != nil {
+        return fmt.Errorf("notify: %w", err)
+    }
+    return nil
 }
+```
+
+`sms.go`：
+
+```go
+package main
+
+import "fmt"
+
+type SMSService struct{}
+
+func (s *SMSService) Send(msg string) error {
+    fmt.Println("SMS:", msg)
+    return nil
+}
+```
+
+`main.go`：
+
+```go
+package main
+
+import "fmt"
 
 func main() {
-    // 在 main 函数中（或应用程序的启动入口）组装依赖
-    smsService := &SMSService{}
-    notifier := NewNotifier(smsService)
-
-    notifier.SendNotification("Hello, Dependency Injection!")
+    notifier := NewNotifier(&SMSService{})
+    if err := notifier.Notify("build finished"); err != nil {
+        fmt.Println("send failed:", err)
+    }
 }
 ```
 
-在这个例子中，`Notifier` 并不关心 `MessageService` 的具体实现是短信、邮件还是其他方式。它只依赖于 `MessageService` 这个抽象。我们通过 `NewNotifier` 这个构造函数将具体的 `SMSService` 实例注入进去。
+运行：
 
-### 深入解析 `github.com/google/wire`
-
-当应用程序的依赖关系变得复杂时，手动编写和维护依赖注入的代码（即 "胶水代码"）会变得繁琐且容易出错。`google/wire` 是一个由 Google 开发的编译时依赖注入工具，旨在自动化这一过程。
-
-#### Wire 的核心理念
-
-Wire 与其他语言中基于反射的运行时依赖注入框架（如 Java Spring）不同，它在**编译时**工作。Wire 通过分析你的代码，自动生成用于依赖注入的 Go 源码文件。
-
-这种方法的优点是：
-
-  * **没有运行时反射:** 生成的代码是纯粹的 Go 代码，没有运行时性能开销。
-  * **编译时安全:** 如果依赖关系缺失或类型不匹配，会在编译时报错，而不是在运行时 panic。
-  * **代码清晰:** 生成的代码是可读的，可以帮助开发者理解应用程序的启动过程和依赖关系图。
-  * **对现有代码无侵入:** Wire 本身不会出现在最终的二进制文件中。
-
-#### Wire 的核心概念
-
-1.  **Provider (提供者):** Provider 是一个普通的 Go 函数，用于创建和提供一个类型的实例。在上面的例子中，`NewNotifier` 和 `NewSMSService` (如果我们创建了它) 就是 Provider。
-
-2.  **Injector (注入器):** Injector 是一个你定义的函数原型，但函数体是 `wire.Build(...)`。Wire 会读取这个函数签名，并根据 `wire.Build` 中列出的 Provider 集合来生成这个函数的完整实现。
-
-#### Wire 的工作流程
-
-1.  **定义组件和它们的 Provider:**
-    为你的应用程序中的每个组件（如数据库连接、服务、处理器等）编写构造函数，这些构造函数就是 Wire 的 Provider。
-
-2.  **创建 Injector 文件:**
-    创建一个名为 `wire.go` 的文件，并在文件顶部使用构建标签 `//go:build wireinject`。这个标签告诉正常的 `go build` 命令忽略这个文件，因为它仅用于 Wire 工具。
-
-3.  **在 Injector 文件中定义 Injector 函数:**
-    在 `wire.go` 中，定义一个或多个 Injector 函数。这些函数的函数体是 `wire.Build(...)`，参数是你希望 Wire 帮你构建的最终对象的 Provider。
-
-4.  **运行 `wire` 命令:**
-    在你的项目根目录下运行 `wire` 命令。
-
-5.  **使用生成的代码:**
-    Wire 会根据 `wire.go` 生成一个名为 `wire_gen.go` 的文件。这个文件包含了 Injector 函数的具体实现。你在应用程序的 `main` 函数中直接调用这个生成的函数即可获得完全初始化的对象。
-
-### 如何在 Golang 项目中使用 Wire 进行依赖注入开发
-
-让我们通过一个更完整的例子来演示如何使用 Wire。
-
-**项目结构:**
-
+```bash
+go run .
 ```
-my-app/
+
+预期输出：
+
+```text
+SMS: build finished
+```
+
+测试时可以直接构造一个假实现：
+
+```go
+type fakeService struct {
+    sent []string
+    err  error
+}
+
+func (f *fakeService) Send(msg string) error {
+    if f.err != nil {
+        return f.err
+    }
+    f.sent = append(f.sent, msg)
+    return nil
+}
+```
+
+这个规模的项目不需要 Wire。手动组装的依赖图一目了然，构造函数本身就是文档。
+
+## 三、Wire 的定位与核心概念
+
+当项目有几十个组件时，`main` 里会堆满创建顺序、接口绑定、错误处理和清理函数。Google Wire 的目标是把这些“胶水代码”交给生成器：
+
+- **Provider（提供者）**：普通的 Go 构造函数，例如 `NewUserService(repo UserRepository) *UserService`。它返回一个类型，或者返回 `(T, error)`、`(T, func())`、`(T, func(), error)`。
+- **Provider Set（提供者集合）**：用 `wire.NewSet(...)` 把一组 provider、绑定和值组合起来，便于按模块复用。
+- **Injector（注入器）**：一个只有签名和 `wire.Build(...)` 的函数，例如 `func InitializeUserHandler() *handler.UserHandler`。Wire 读取它并生成完整函数体。
+- **Binding（绑定）**：用 `wire.Bind(new(Interface), new(*Impl))` 告诉 Wire：需要接口时使用哪个具体实现。
+- **Value / Struct / FieldsOf**：把已有值、结构体字段或配置注入对象图，避免为了一个字符串写 provider。
+
+Wire 的工作方式是：
+
+1. 用 `go/packages` 加载带 `wireinject` 构建标签的源码；
+2. 找到函数体只有 `wire.Build(...)` 的注入器；
+3. 解析 provider 的输入、输出类型，建立依赖图；
+4. 检查缺失 provider、重复 provider、接口未绑定、循环依赖等问题；
+5. 生成带 `!wireinject` 标签的 `wire_gen.go`，里面是普通的变量声明和函数调用。
+
+因此，运行时没有反射扫描，也没有容器注册表；生成的代码可读、可断点、可被编译器优化。需要精确说明的是：**Wire 命令行工具不会进入最终二进制，但 `github.com/google/wire` 包可能被链接**——如果 provider set 声明在 `wire.go` 中，Wire 会把它复制到 `wire_gen.go`，生成文件会保留 `wire.NewSet(...)` 的初始化。若希望二进制完全不依赖该包，可把 provider 列表直接内联到 `wire.Build(...)`，并避免在生成文件中保留 set 变量。
+
+## 四、完整示例：接口绑定 + Provider Set
+
+下面是一个三层结构：`handler -> service -> repository`。仓库接口在 `repository` 包中定义，具体实现是内存版本；Wire 负责把接口绑定到具体实现。
+
+目录：
+
+```text
+di-wire/
 ├── go.mod
 ├── main.go
-├── handler
+├── wire.go
+├── wire_gen.go
+├── handler/
 │   └── user_handler.go
-├── service
+├── service/
 │   └── user_service.go
-├── repository
-│   └── user_repository.go
-└── wire.go
+└── repository/
+    └── memory_user_repository.go
 ```
 
-#### 1\. 定义组件
+`go.mod`：
 
-**repository/user\_repository.go:**
+```go
+module example.com/di-wire
+
+go 1.27
+
+require github.com/google/wire v0.7.0
+```
+
+`repository/memory_user_repository.go`：
 
 ```go
 package repository
 
-import "fmt"
+import (
+    "context"
+    "fmt"
+)
 
-type UserRepository struct{}
-
-func NewUserRepository() *UserRepository {
-	return &UserRepository{}
+type UserRepository interface {
+    GetUser(ctx context.Context, id int) (string, error)
 }
 
-func (r *UserRepository) GetUser(id int) string {
-	return fmt.Sprintf("User %d", id)
+type MemoryUserRepository struct {
+    users map[int]string
+}
+
+func NewMemoryUserRepository() *MemoryUserRepository {
+    return &MemoryUserRepository{
+        users: map[int]string{1: "Ada", 2: "Linus"},
+    }
+}
+
+func (r *MemoryUserRepository) GetUser(ctx context.Context, id int) (string, error) {
+    if err := ctx.Err(); err != nil {
+        return "", err
+    }
+    name, ok := r.users[id]
+    if !ok {
+        return "", fmt.Errorf("user %d not found", id)
+    }
+    return name, nil
 }
 ```
 
-**service/user\_service.go:**
+`service/user_service.go`：
 
 ```go
 package service
 
-import "my-app/repository"
+import (
+    "context"
+
+    "example.com/di-wire/repository"
+)
 
 type UserService struct {
-	Repo *repository.UserRepository
+    repo repository.UserRepository
 }
 
-func NewUserService(repo *repository.UserRepository) *UserService {
-	return &UserService{Repo: repo}
+func NewUserService(repo repository.UserRepository) *UserService {
+    return &UserService{repo: repo}
 }
 
-func (s *UserService) GetUserName(id int) string {
-	return s.Repo.GetUser(id)
+func (s *UserService) GetUserName(ctx context.Context, id int) (string, error) {
+    return s.repo.GetUser(ctx, id)
 }
 ```
 
-**handler/user\_handler.go:**
+`handler/user_handler.go`：
 
 ```go
 package handler
 
-import "my-app/service"
+import (
+    "context"
+
+    "example.com/di-wire/service"
+)
 
 type UserHandler struct {
-	Service *service.UserService
+    service *service.UserService
 }
 
 func NewUserHandler(service *service.UserService) *UserHandler {
-	return &UserHandler{Service: service}
+    return &UserHandler{service: service}
 }
 
-func (h *UserHandler) GetUser(id int) string {
-	return h.Service.GetUserName(id)
+func (h *UserHandler) GetUser(ctx context.Context, id int) (string, error) {
+    return h.service.GetUserName(ctx, id)
 }
 ```
 
-注意：每个组件都有一个 `New...` 格式的构造函数，这就是它们的 Provider。
-
-#### 2\. 安装 Wire
-
-```bash
-go install github.com/google/wire/cmd/wire@latest
-```
-
-#### 3\. 创建 Injector (`wire.go`)
-
-在项目根目录下创建 `wire.go` 文件：
+`wire.go`（注意顶部的构建标签）：
 
 ```go
 //go:build wireinject
@@ -211,37 +304,64 @@ go install github.com/google/wire/cmd/wire@latest
 package main
 
 import (
-	"my-app/handler"
-	"my-app/repository"
-	"my-app/service"
+    "example.com/di-wire/handler"
+    "example.com/di-wire/repository"
+    "example.com/di-wire/service"
 
-	"github.com/google/wire"
+    "github.com/google/wire"
 )
 
-// InitializeUserHandler 是一个 Injector
+var UserSet = wire.NewSet(
+    repository.NewMemoryUserRepository,
+    wire.Bind(new(repository.UserRepository), new(*repository.MemoryUserRepository)),
+    service.NewUserService,
+    handler.NewUserHandler,
+)
+
 func InitializeUserHandler() *handler.UserHandler {
-	wire.Build(
-		repository.NewUserRepository,
-		service.NewUserService,
-		handler.NewUserHandler,
-	)
-	return nil // 返回值在这里不重要，Wire 会生成正确的返回值
+    wire.Build(UserSet)
+    return nil
 }
 ```
 
-`wire.Build` 函数接受一系列 Provider 作为参数。Wire 会分析这些 Provider 之间的依赖关系（例如，`NewUserService` 依赖 `NewUserRepository`），并按正确的顺序调用它们。
+`main.go`：
 
-#### 4\. 生成代码
+```go
+package main
 
-在项目根目录下运行 `wire` 命令：
+import (
+    "context"
+    "fmt"
+)
 
-```bash
-wire
+func main() {
+    h := InitializeUserHandler()
+    name, err := h.GetUser(context.Background(), 1)
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println("user:", name)
+}
 ```
 
-这会生成 `wire_gen.go` 文件：
+安装并运行 Wire：
 
-**wire\_gen.go:**
+```bash
+go mod tidy
+go install github.com/google/wire/cmd/wire@v0.7.0
+wire
+go run .
+```
+
+Go 1.24 及以上也可以把工具版本记录在模块中：
+
+```bash
+go get -tool github.com/google/wire/cmd/wire@v0.7.0
+go tool wire
+go run .
+```
+
+生成的 `wire_gen.go` 形如（实际变量名可能随 Wire 版本变化）：
 
 ```go
 // Code generated by Wire. DO NOT EDIT.
@@ -253,74 +373,144 @@ wire
 package main
 
 import (
-	"my-app/handler"
-	"my-app/repository"
-	"my-app/service"
+    "example.com/di-wire/handler"
+    "example.com/di-wire/repository"
+    "example.com/di-wire/service"
+    "github.com/google/wire"
 )
 
-// Injectors from wire.go:
-
-// InitializeUserHandler 是一个 Injector
 func InitializeUserHandler() *handler.UserHandler {
-	userRepository := repository.NewUserRepository()
-	userService := service.NewUserService(userRepository)
-	userHandler := handler.NewUserHandler(userService)
-	return userHandler
+    memoryUserRepository := repository.NewMemoryUserRepository()
+    userService := service.NewUserService(memoryUserRepository)
+    userHandler := handler.NewUserHandler(userService)
+    return userHandler
 }
+
+// wire.go:
+
+var UserSet = wire.NewSet(repository.NewMemoryUserRepository, wire.Bind(new(repository.UserRepository), new(*repository.MemoryUserRepository)), service.NewUserService, handler.NewUserHandler)
 ```
 
-可以看到，Wire 自动生成了我们在 `main` 函数中需要手动编写的“胶水代码”。
+生成文件里的 `InitializeUserHandler` 没有任何反射或容器查找；它只是把手工组装的顺序写了出来。`wire.Bind` 让 `NewUserService` 的参数（接口）与 `NewMemoryUserRepository` 的返回（具体指针）连接起来。`wire.go` 被 `wireinject` 标签排除在普通构建之外，`wire_gen.go` 被 `!wireinject` 标签排除在 Wire 分析之外，二者不会同时参与编译。上面的生成结果来自 Wire v0.7.0 的实际运行；不同版本可能在 `// +build` 行、set 变量的复制方式上略有差异。
 
-#### 5\. 使用生成的 Injector
+## 五、错误传播、清理函数和常用构造器
 
-现在，我们可以在 `main.go` 中使用生成的 `InitializeUserHandler` 函数：
+### 1. Provider 返回 error
 
-**main.go:**
+真实项目的数据库、Redis、HTTP 客户端初始化会失败。Wire 支持 provider 返回 `(T, error)`，此时注入器也必须返回 `error`：
 
 ```go
-package main
+func NewUserService(repo repository.UserRepository) (*UserService, error) {
+    if repo == nil {
+        return nil, fmt.Errorf("repository is nil")
+    }
+    return &UserService{repo: repo}, nil
+}
 
-import "fmt"
-
-func main() {
-	// 直接调用生成的 Injector 函数
-	userHandler := InitializeUserHandler()
-
-	// 现在 userHandler 已经是一个完全初始化、所有依赖都已注入的实例
-	userName := userHandler.GetUser(1)
-	fmt.Println(userName) // 输出: User 1
+func InitializeUserHandler() (*handler.UserHandler, error) {
+    wire.Build(UserSet)
+    return nil, nil
 }
 ```
 
-### Wire 核心代码逻辑实现解析
+生成代码会在每一步检查错误并提前返回，调用方必须处理 `err`。如果 provider 返回清理函数 `(T, func())`，注入器会返回 `func()`，调用方用 `defer cleanup()` 释放资源。若同时返回 `(T, func(), error)`，生成器会把错误和清理函数一起传播；具体签名以 Wire 生成的代码为准。
 
-Wire 的核心在于其命令行工具的实现，它本质上是一个代码分析和生成器。其工作原理可以概括为以下几个步骤：
+### 2. 值、结构体和字段
 
-1.  **加载和解析包:**
-    Wire 使用 `golang.org/x/tools/go/packages` 包来加载和解析 `wire.go` 文件及其引用的所有 Go 源代码。它会构建出这些包的抽象语法树 (AST) 和类型信息。
+```go
+var DSN = "memory://users"
 
-2.  **识别 Injector:**
-    Wire 遍历 AST，寻找函数体仅包含 `wire.Build(...)` 调用的函数。这些函数被识别为 Injector。
+var UserSet = wire.NewSet(
+    repository.NewMemoryUserRepository,
+    wire.Bind(new(repository.UserRepository), new(*repository.MemoryUserRepository)),
+    service.NewUserService,
+    handler.NewUserHandler,
+)
+```
 
-3.  **构建依赖图:**
-    对于每个 Injector，Wire 分析 `wire.Build` 中提供的 Provider 集合。
+`wire.Value(DSN)` 适合注入常量或已经构造好的值，但必须确认对象图中确实有 provider 消费 `string` 类型，否则它不会被生成到注入器里。`wire.Struct(new(Config), "*")` 可以把结构体的所有字段作为 provider；`wire.FieldsOf(new(Config), "DSN", "Timeout")` 可以把字段提取成可注入类型。注意同一种类型在图中出现多个 provider 时会产生冲突，需要提供不同包装类型或拆分 provider set。
 
-      * 它检查每个 Provider 函数的签名，确定其输入参数（依赖）和返回值（提供的类型）。
-      * 通过递归地分析依赖关系，Wire 在内存中构建一个有向无环图 (DAG)，这个图描述了如何从已有的 Provider 构建出最终目标类型（Injector 的返回值类型）。
+## 六、如何测试生成后的对象图
 
-4.  **图的遍历和代码生成:**
+Wire 生成的代码也是普通 Go 代码，因此可以直接调用 `InitializeUserHandler()` 做集成测试；如果要把依赖替换为假实现，通常有两种方式：
 
-      * 一旦依赖图构建完成，Wire 会进行拓扑排序，以确定 Provider 的正确调用顺序。
-      * 它会检查图中是否存在循环依赖或缺失的 Provider，如果存在，则会报错。
-      * 最后，Wire 根据排序后的调用顺序，生成一个 Go 源文件 (`wire_gen.go`)。文件中包含了 Injector 函数的具体实现，其中按顺序声明变量并调用各个 Provider 函数。
+1. **在测试中手工构造**：绕过注入器，直接调用 `handler.NewUserHandler(service.NewUserService(fakeRepo))`，适合单元测试；
+2. **为测试提供另一套注入器**：在 `wire_test.go` 中使用 `wireinject` 标签和测试 provider set，生成测试专用注入器。这样能同时验证生产对象图和测试替换是否一致。
 
-5.  **处理接口绑定和值绑定:**
+手工测试示例：
 
-      * **`wire.Bind`:** 当你需要将一个具体类型绑定到一个接口时，可以使用 `wire.Bind(new(MyInterface), new(MyImplementation))`。Wire 在构建图时会记录这种绑定关系，当图中需要 `MyInterface` 时，它会自动使用 `MyImplementation` 的 Provider。
-      * **`wire.Value`:** 当你需要注入一个普通的值（而不是通过 Provider 创建的）时，可以使用 `wire.Value`。
+```go
+package handler_test
 
-Wire 的实现巧妙地利用了 Go 语言强大的工具链和类型系统，在编译时完成了所有繁重的工作，为开发者提供了一种既安全又高效的依赖注入解决方案。
+import (
+    "context"
+    "testing"
 
-### 结论
+    "example.com/di-wire/handler"
+    "example.com/di-wire/service"
+)
 
-依赖注入是构建健壮、可维护的 Go 应用程序的关键模式。虽然通过构造函数手动注入在小型项目中非常有效，但随着项目规模的增长，依赖关系会变得复杂。Google 的 `wire` 工具通过自动生成编译时安全的依赖注入代码，极大地简化了这一过程。它不仅减少了样板代码，还通过编译时检查保证了依赖图的正确性，是现代 Golang 开发中进行依赖注入的强大助力。掌握 Wire，可以让你更专注于业务逻辑的实现，而不是繁琐的依赖管理。
+type fakeRepo struct{}
+
+func (fakeRepo) GetUser(ctx context.Context, id int) (string, error) {
+    return "Test User", nil
+}
+
+func TestGetUser(t *testing.T) {
+    h := handler.NewUserHandler(service.NewUserService(fakeRepo{}))
+    got, err := h.GetUser(context.Background(), 42)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if got != "Test User" {
+        t.Fatalf("got %q, want %q", got, "Test User")
+    }
+}
+```
+
+运行：
+
+```bash
+go test ./...
+```
+
+测试不依赖 Wire 生成文件，也不需要启动数据库；它验证的是 handler/service 在给定接口实现下的行为。生成器负责“装配正确”，单元测试负责“业务正确”，两者不要混为一谈。
+
+## 七、常见报错与排查
+
+| 报错/现象 | 常见原因 | 处理 |
+| --- | --- | --- |
+| `injector ... has no provider for ...` | 接口没有绑定具体实现，或缺少某个构造函数 | 加入 `wire.Bind` 或对应 provider |
+| `multiple bindings for ...` | 同一类型被多个 provider 提供 | 删除重复 provider，或引入不同的包装类型/命名类型 |
+| `cycle for ...` | A 依赖 B，B 又依赖 A | 拆出接口、延迟初始化或重新划分职责 |
+| `injector ... has a non-empty body` | 注入器函数体不是纯 `wire.Build` | 只保留 `wire.Build(...)` 和返回零值 |
+| `wire: no injectors were found` | 缺少 `//go:build wireinject` 标签，或 `wire` 命令跑错目录 | 检查标签和包路径，在 `wire.go` 所在目录执行 |
+| 普通 `go build` 找不到 `InitializeUserHandler` | 只保留了 `wire.go`，没有生成 `wire_gen.go` | 运行 `wire` 或 `go generate ./...` 后再构建 |
+| 测试时出现重复注入器 | 测试文件也定义了同名注入器 | 用不同的函数名/构建标签，避免同时编译 |
+
+如果希望把生成步骤固定下来，可以在 `wire.go` 中加入：
+
+```go
+//go:generate go run -mod=mod github.com/google/wire/cmd/wire@v0.7.0
+```
+
+然后执行 `go generate ./...`。CI 中应生成后检查 `git diff --exit-code wire_gen.go`，防止生成代码与 provider 定义漂移。
+
+## 八、什么时候不该用 Wire
+
+- 项目只有少量组件，手写构造函数更直观；
+- 需要运行时根据配置、插件或用户输入动态选择实现，Wire 的静态图不适合；
+- 对象需要复杂的作用域（请求级、会话级）和代理拦截，应该考虑专门的 DI 框架或显式工厂；
+- provider 图高度动态，频繁增删导致生成代码噪音大于收益。
+
+Wire 的优势是“把组装关系变成编译期可检查的普通代码”，代价是引入一个生成步骤和一套 provider 组织约定。它最适合中大型 Go 服务：依赖关系相对稳定、启动时一次性组装、强调可读性和可测试性。
+
+## 九、参考
+
+- [google/wire 仓库](https://github.com/google/wire)
+- [Wire 用户指南](https://github.com/google/wire/blob/main/docs/guide.md)
+- [Wire 最佳实践](https://github.com/google/wire/blob/main/docs/best-practices.md)
+- [Go 1.24 Release Notes：tool 指令与 `go tool`](https://go.dev/doc/go1.24)
+- [Organizing a Go module](https://go.dev/doc/modules/layout)
+
+> 验证说明：本文的 Wire 示例已在 Go 1.27.0 + Wire v0.7.0 下执行 `wire` 生成、`go run .` 和 `go test ./...`；生成代码中的 set 复制行为与变量名可能随 Wire 版本变化，升级后应重新生成并检查差异。

@@ -1,6 +1,7 @@
 ---
 title: "灰度发布实践"
 date: 2025-09-18T13:50:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/实践/研发效能"]
@@ -12,6 +13,8 @@ tags: ["研发效能"]
 灰度发布通常用来渐进式地将流量从旧版本切换到新版本，以验证新版本的稳定性和性能。
 
 我们来详细讲解在Kubernetes（K8s）中实施灰度发布的完整流程。这篇解答将覆盖**核心概念、不同实现方式、研发层面的具体实操、以及如何通过自研CD程序调用K8s API来自动化灰度发布和验证**。
+
+> **审校提示（截至 2026-12 核对）**：Kubernetes 社区的 **Ingress-NGINX 已于 2026 年 3 月退役**，之后不再有功能发布或安全修复；下面保留其注解示例，只用于理解灰度概念和迁移旧配置，不应作为新集群的选型。新设计应优先使用 **Gateway API** 加受支持的实现，并配合 Argo Rollouts/Flagger 等渐进式交付控制器。原文开头“Service 同时选中 v1/v2”的示例不能精确分流，后文虽已修正，落地时仍必须用独立 Service；详见文末“2026 审校：从退役注解迁移到 Gateway API 与可验证的渐进式交付”。
 
 -----
 
@@ -38,7 +41,7 @@ tags: ["研发效能"]
 
 在K8s中，单纯使用原生的`Deployment`和`Service`资源很难做到精细的流量控制。因此，业界主流的实现方式是借助**Ingress Controller**或**服务网格（Service Mesh）**。
 
-这里我们以最常用、最简单的 **Ingress-NGINX** 为例进行实操讲解。
+为了理解注解式流量的历史用法，这里以 **Ingress-NGINX**（已退役，详见文末）为例；新集群不要把这段当作首选方案。
 
 #### 准备工作
 
@@ -314,3 +317,117 @@ def update_canary_weight(ingress_name, namespace, new_weight):
   * **更高级的工具**:
       * **服务网格 (Service Mesh)**: 如Istio, Linkerd。它们在7层提供了更强大的流量治理能力，可以实现基于用户请求头（如`user-agent`, `cookie`）、用户ID等更复杂的灰度策略，而不仅仅是权重。
       * **渐进式交付工具**: 如**Argo Rollouts**, **Flagger**。这些工具是K8s上的开源项目，它们封装了上面我们讨论的所有自动化逻辑（部署新版、修改Ingress/Service Mesh、查询监控、自动决策），你只需要通过声明式的YAML来定义灰度策略即可，无需自己编写复杂的CD程序。**对于大多数团队来说，直接使用这类工具是更推荐的最佳实践。**
+
+## 2026 审校：从退役注解迁移到 Gateway API 与可验证的渐进式交付
+
+### 1. 先更新工具事实，再谈灰度
+
+截至 2026-12 核对：Kubernetes 官方在 2025-11-11 宣布 Ingress-NGINX 进入退役流程，2026 年 3 月后不再提供后续发布、缺陷修复或新的安全修复；既有安装和镜像仍可继续运行，但既有部署不会因此自动获得维护。官方建议迁移到 [Gateway API](https://gateway-api.sigs.k8s.io/) 或其他受维护的入口实现；官方的 [Ingress-NGINX 退役说明](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) 以及 [2026-02 的迁移注意事项](https://kubernetes.io/blog/2026/02/27/ingress-nginx-before-you-migrate/) 是核对此事实的入口。**Ingress API 本身没有被宣布退役**；退役的是社区维护的 `kubernetes/ingress-nginx` 控制器。如果暂时保留旧配置，至少盘点所有 `nginx.ingress.kubernetes.io/*` 注解、snippet、lua、TCP/UDP ConfigMap 和自定义模板，评估替换实现是否等价，不要只做 YAML 字段改名。
+
+Gateway API 在 2026 年继续演进：v1.5 把 ListenerSet、TLSRoute、HTTPRoute CORS 等推进到 Standard，v1.6.0（2026-06-30）让 TCPRoute/UDPRoute 进入 Standard；部署前请查所选实现支持的 Gateway API 版本、conformance profile 与 CRD 安装情况，而不是假设 v1.6 的所有字段在每个控制器上都已可用。迁移可先用官方 `ingress2gateway`，例如 `ingress2gateway print --providers=ingress-nginx --input-file ingress.yaml`，得到候选 Gateway/HTTPRoute；工具会尽量转换支持的行为并报告无法自动翻译的注解，仍需人工核对路由、TLS、默认后端和外部流量入口。参考 [Ingress2Gateway 1.0 发布说明](https://kubernetes.io/zh-cn/blog/2026/03/20/ingress2gateway-1-0-release/) 与 [项目 Usage](https://github.com/kubernetes-sigs/ingress2gateway)。
+
+旧 Ingress-NGINX 还有几个容易在迁移中变成事故的语义差异：启用 regex 后路径可能按前缀且不区分大小写匹配，`use-regex` 和 `rewrite-target` 的影响范围可能扩散到同一 host 的其它 Ingress，缺末尾斜杠会自动 301，URL 的点段/重复斜杠归一化也不同。迁移测试必须用真实 URL 样例对这些边界做差分，而不是只看 `kubectl get` 显示 Ready。
+
+### 2. 用 Gateway API 精确分流
+
+核心对象只有三类：`Gateway` 定义入口监听器，`HTTPRoute` 定义匹配和权重，两个独立 `Service` 分别选择 v1/v2 Pod。下面所有 YAML 都是结构示意；部署时替换 `gatewayClassName`、镜像、端口和域名，并确认所选 Gateway 实现支持 `weight`。
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: myapp-gateway
+spec:
+  gatewayClassName: REPLACE_WITH_INSTALLED_CLASS
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: myapp.example.com
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: myapp-route
+spec:
+  parentRefs:
+    - name: myapp-gateway
+  hostnames:
+    - myapp.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: myapp-service-v1
+          port: 80
+          weight: 90
+        - name: myapp-service-v2
+          port: 80
+          weight: 10
+```
+
+`weight` 是相对权重，不是“每个用户固定分组”：不同请求可能落到不同版本，同一连接的 keep-alive/HTTP2/WebSocket 流不会因为后来调权重而被逐条重新分流，长连接会继续停在旧版本直到断开。缓存、移动端长轮询、重试和未带版本标签的异步任务也不受这个比例控制。因此：
+
+- 做用户/租户级体验验证时，用请求头或 Cookie 选路，并确保边缘层清理客户端伪造的内部灰度头；不要把仅靠权重得到的“10% 用户”当作受控灰度人群。
+- 做业务指标比较时，服务端在指标上同时带上 `version`、`route`、`status`、依赖错误等标签；只有入口 controller 的聚合 QPS 不够，因为它不告诉你 v2 内部哪条依赖失败，也无法覆盖不经过入口的后台任务。
+- 数据库迁移采用 expand/contract：先加兼容字段/双写，再切读，最后清理旧字段。应用代码可回滚不等于数据库变更可回滚；缓存键、消息 schema、外部回调也保持新旧版本双向兼容。
+- 后台消费者、定时任务、长连接、批处理和搜索重建不会因 HTTP 权重自动灰度，需独立的版本化队列、消费者灰度开关或影子执行，并在发布计划里单列。
+
+### 3. 用声明式控制器替代手写“改注解循环”
+
+原文第三部分的 Python 循环抓住了“观测—判断—推进/回退”的本质，但自己操作 Ingress annotation 会遇到控制器版本差异、并发写覆盖、状态丢失、重启后不知道灰度进行到哪一步等问题。原代码还把整个 Ingress 对象传给 `patch_namespaced_ingress`，这不是最小更新，也不适合并发调权；生产上应使用服务端 PATCH、检查 `resourceVersion`/冲突或改用声明式控制器。
+
+[Argo Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/) 用 `Rollout` 代替 `Deployment`，通过 `steps` 控制权重和暂停，通过 `AnalysisTemplate` 查询 Prometheus，失败时自动中止并回退流量；Flagger 则通过 Canary CRD 与流量提供者协作。无论选哪个，都应先确认它是否原生支持你的 Gateway 实现/版本、安装对应 CRD，再把 `stableService`、`canaryService`、路由资源和指标地址接好；不要把某版本的 `trafficRouting` 插件字段直接抄进所有集群。
+
+一个只表达分析策略的 `AnalysisTemplate` 骨架如下（不包含控制器特定的流量路由配置，因此不能单独完成流量切换）：
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: canary-http-health
+spec:
+  metrics:
+    - name: success-rate
+      interval: 60s
+      count: 5
+      failureLimit: 2
+      successCondition: result[0] >= 0.99
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc:9090
+          query: |
+            sum(rate(http_requests_total{version="v2",code!~"5.."}[2m]))
+            /
+            clamp_min(sum(rate(http_requests_total{version="v2"}[2m])), 1e-9)
+```
+
+上面的查询把“没有请求量”算成 0 并判失败；低流量服务更好的做法是单独设置最小样本量，没有足够样本时进入人工确认或 inconclusive，而不是自动放量。金丝雀分析应以错误率、延迟分位、饱和度及关键业务成功率为主，和同一时间段的 v1 基线比较；只设“5xx < 1%”在低流量或依赖局部故障时会漏报，只看平均值会掩盖尾延迟。Argo Rollouts 文档也说明了空结果、NaN/Infinity、连续成功/失败次数和失败上限的处理需显式配置，不能默认它们符合业务预期。
+
+### 4. 推进、回滚与收尾的正确顺序
+
+建议的起点流程（数值是示例，不是通用标准）：
+
+1. 发布 v2 的 Deployment/ReplicaSet 与独立 Service，先确认镜像摘要、配置、Secret、迁移兼容、探针、`minReadySeconds`、PodDisruptionBudget 和优雅退出都正确。
+2. 控制器创建 v2 副本，初始可设为 0 或只给内部测试流量；通过就绪探针后，将入口权重设到 1%–5%，至少观察一个业务高峰周期或达到最小样本量。
+3. 逐级增大到 25%、50%、100%；每级先看入口与服务的成功率、p95/p99、资源饱和度、队列积压和核心业务指标，再核对实际流量分布与预期一致。控制器没观测到期望流量时不能“继续按计划放量”。
+4. 任一硬门禁失败即 `abort`/回退权重到 0，同时确认 v1 仍有足够容量并已恢复流量；不要立即删除任何对象。涉及持久化的改动先走禁止回滚检查点。
+5. 全量后保持旧版本一段时间，确认新版本稳定、无长事务/积压；再将稳定 Service 指向新版本，观察就绪与流量，最后才缩容和清理旧版本。若先删旧版再切稳定流量，会把一次可回滚的发布变成容量事故。
+
+关键验证清单：错误率上升自动回滚；无样本不会误放量；调权重时新请求比例合理且长连接不被误判；旧版本缩容后 Pod 进入 Terminating 时不再接新流量且完成优雅退出；回滚不需要回滚数据库；队列/异步消费者有独立版本门禁；告警能关联到发布单；出现指标缺失、发布锁过期或控制器故障时可人工暂停并保持服务。以上是设计验收项，本文没有在真实集群执行这些演练。
+
+入口资源迁移、自定义控制器生产差距与 Gateway API 的更多细节，见同站 [k8s ingress 开发](/posts/tech/practice/devops/k8s-ingress-dev/)。
+
+### 5. 参考资料
+
+- [Kubernetes：Ingress NGINX Retirement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/)
+- [Kubernetes：Before You Migrate 的五个 Ingress-NGINX 行为](https://kubernetes.io/blog/2026/02/27/ingress-nginx-before-you-migrate/)
+- [Gateway API：HTTP traffic splitting](https://gateway-api.sigs.k8s.io/guides/user-guides/traffic-splitting/)
+- [Ingress2Gateway：项目 Usage](https://github.com/kubernetes-sigs/ingress2gateway)
+- [Argo Rollouts：Analysis & Progressive Delivery](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/)
+- [Flagger：How it works](https://docs.flagger.app/usage/how-it-works)

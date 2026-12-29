@@ -1,6 +1,7 @@
 ---
 title: "高可用架构中的熔断器如何设计"
 date: 2026-05-10T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -108,14 +109,12 @@ func (c *Counts) clear() {
 }
 
 func (c *Counts) onFailure() {
-	c.Requests++
 	c.TotalFailures++
 	c.ConsecutiveFailures++
 	c.ConsecutiveSuccesses = 0
 }
 
 func (c *Counts) onSuccess() {
-	c.Requests++
 	c.TotalSuccesses++
 	c.ConsecutiveSuccesses++
 	c.ConsecutiveFailures = 0
@@ -143,9 +142,11 @@ type CircuitBreaker struct {
 	state   State
 	counts  Counts
 	expiry  time.Time
+	generation uint64
 }
 
 func New(st Settings) *CircuitBreaker {
+	now := time.Now()
 	cb := &CircuitBreaker{
 		name:          st.Name,
 		maxRequests:   st.MaxRequests,
@@ -153,13 +154,15 @@ func New(st Settings) *CircuitBreaker {
 		timeout:       st.Timeout,
 		readyToTrip:   st.ReadyToTrip,
 		onStateChange: st.OnStateChange,
+		state:         StateClosed,
+		generation:    1,
 	}
 
 	if cb.maxRequests == 0 {
 		cb.maxRequests = 5
 	}
 	if cb.interval == 0 {
-		cb.interval = time.Duration(0)
+		cb.interval = 10 * time.Second
 	}
 	if cb.timeout == 0 {
 		cb.timeout = 30 * time.Second
@@ -168,7 +171,7 @@ func New(st Settings) *CircuitBreaker {
 		cb.readyToTrip = defaultReadyToTrip(st.FailureRatio)
 	}
 
-	cb.setState(StateClosed, time.Now())
+	cb.expiry = now.Add(cb.interval)
 	return cb
 }
 
@@ -177,10 +180,11 @@ func defaultReadyToTrip(ratio float64) func(counts Counts) bool {
 		ratio = 0.6
 	}
 	return func(counts Counts) bool {
-		if counts.Requests < 20 {
+		completed := counts.TotalFailures + counts.TotalSuccesses
+		if completed < 20 {
 			return false
 		}
-		failureRatio := float64(counts.TotalFailures) / float64(counts.Requests)
+		failureRatio := float64(counts.TotalFailures) / float64(completed)
 		return failureRatio >= ratio
 	}
 }
@@ -270,6 +274,7 @@ func (cb *CircuitBreaker) currentState(now time.Time) (State, uint64) {
 	case StateClosed:
 		if !cb.expiry.IsZero() && cb.expiry.Before(now) {
 			cb.counts.clear()
+			cb.generation++
 			cb.expiry = now.Add(cb.interval)
 		}
 	case StateOpen:
@@ -277,7 +282,7 @@ func (cb *CircuitBreaker) currentState(now time.Time) (State, uint64) {
 			cb.setState(StateHalfOpen, now)
 		}
 	}
-	return cb.state, 0
+	return cb.state, cb.generation
 }
 
 func (cb *CircuitBreaker) setState(state State, now time.Time) {
@@ -287,6 +292,7 @@ func (cb *CircuitBreaker) setState(state State, now time.Time) {
 
 	prev := cb.state
 	cb.state = state
+	cb.generation++
 	cb.counts.clear()
 
 	switch state {
@@ -319,6 +325,7 @@ func (cb *CircuitBreaker) State() State {
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -381,8 +388,10 @@ func NewResilientService(cb *CircuitBreaker, fallback func() (interface{}, error
 }
 
 func (s *ResilientService) Call(fn func() (interface{}, error)) (interface{}, error) {
+	var result interface{}
 	err := s.cb.Execute(func() error {
-		result, err := fn()
+		var err error
+		result, err = fn()
 		if err != nil {
 			return err
 		}
@@ -396,7 +405,7 @@ func (s *ResilientService) Call(fn func() (interface{}, error)) (interface{}, er
 		return nil, err
 	}
 
-	return fn()
+	return result, nil
 }
 ```
 
@@ -428,9 +437,9 @@ func (s *ResilientService) Call(fn func() (interface{}, error)) (interface{}, er
 |------|--------|--------|
 | 目的 | 防止故障扩散 | 防止过载 |
 | 触发条件 | 下游错误率超阈值 | 请求量超阈值 |
-| 状态 | 有状态（Closed/Open/HalfOpen） | 无状态 |
-| 作用方向 | 保护调用方 | 保护被调用方 |
-| 恢复方式 | 自动探测恢复 | 持续限流 |
+| 状态 | 有状态（Closed/Open/HalfOpen） | 有状态（计数器、时间戳、令牌桶或队列） |
+| 作用方向 | 保护调用方及共享下游，切断故障链路 | 保护被限流资源及下游容量 |
+| 恢复方式 | 超时后 Half-Open 探测，成功再 Closed | 窗口滑动/令牌补充/队列排空后恢复 |
 
 **最佳实践**：熔断器 + 限流器配合使用。限流器在入口处控制流量，熔断器在调用链中防止故障扩散。
 
@@ -439,10 +448,33 @@ func (s *ResilientService) Call(fn func() (interface{}, error)) (interface{}, er
 - **Netflix Hystrix**：Java生态最著名的熔断器，已停止维护
 - **Resilience4j**：Hystrix的替代品，轻量级函数式设计
 - **Sentinel**：阿里开源，支持熔断+限流+系统保护
-- **GoBreaker**：Go生态最流行的熔断器库，Sony开源
+- **GoBreaker**：Sony 开源的 Go 熔断器库，v2 增加了滚动窗口、错误分类、排除项以及可选共享存储
 - **Istio**：Service Mesh层面支持熔断，无需修改代码
 
-### 九、总结
+### 九、截至 2026-12 核对：慢调用、重试与多实例边界
+
+**状态机只是外壳，错误分类决定它是否有效。** 上游超时、连接拒绝、TLS 失败、可重试的 5xx 通常算“依赖不可用”；参数校验失败、资源不存在、调用方主动取消通常不应计入熔断失败率，否则攻击者或用户误操作就能放大成“熔断”。但“调用方取消”也要分清主动取消与网关 Deadline 到期后的被动取消。GoBreaker v2 的 `IsSuccessful` / `IsExcluded` 正是为此存在；没有分类器时，默认非 nil error 都算失败会误伤。超时未返回既算失败又要及时结束探测，避免 Half-Open 被一个悬挂请求卡住。
+
+**慢调用需要单独看。** 只看错误率会漏掉“全部 200 OK 但延迟从 50ms 涨到 5s”的情况；只看平均延迟又会被长尾掩盖。生产设计至少同时记录：请求数、失败数、超时数、延迟分位（p95/p99）、在途数、排队时长。常见策略是“滚动窗口内慢调用比例超阈值”或“并发/排队达到容量上限”触发保护，但慢调用可能只是调用方自己的超时预算设置不当，阈值必须按接口 SLO、窗口和最小样本数标定。示例中的固定窗口/单进程状态适合讲清状态转移；多实例各自统计，天然存在窗口和探测时刻不一致，阈值附近会抖动。
+
+**多实例不要共享一把“全局熔断开关”。** 推荐按“下游集群 × 操作/路由”建本地熔断器，必要时再按实例做异常点摘除。整套服务共享一个错误率会在单个坏实例时过度摘除，单实例粒度又会在客户端之间不一致；最终保护应该由**有限重试 + 每个实例的并发上限 + 熔断/异常点摘除 + 负载均衡避开坏点**共同完成。重试本身会放大流量：一次故障若被每个上游重试 3 次，故障下游看到 4 倍流量，因此重试要限制次数、仅幂等操作、加随机退避和全局重试预算。
+
+**Envoy/Istio 中的同名概念要拆开写。** Envoy 的 circuit breaking 是最大连接、最大挂起请求、最大活动请求、最大活动重试等资源上限，每个 Envoy 进程独立执行、并非全局协调；达到上限返回快速失败。按端点连续失败摘除是 outlier detection；按错误率打开再半开探测则是应用库或本地熔断器常见状态机。GoBreaker v2 的 `Settings.Timeout<=0` 为 60 秒、`MaxRequests==0` 时半开只放行 1 个；它的 `Interval<=0` 不清理 Closed 计数，而 `BucketPeriod` 可启用滚动窗口。不要把不同实现的默认值互相套用。
+
+**半开恢复的边界。** Half-Open 同时放行 `MaxRequests` 个请求并不保证它们会成功：应同时以单次调用超时/取消封顶，并为探测结果用 generation 或等价版本号防止“旧请求晚到，把新状态算错”。上面的示例已在状态切换和 Closed 窗口重置时递增 generation；否则迟到的旧结果会污染新窗口。状态切换回调在持锁区内执行，回调里不能再调用熔断器的 `State()`/`Execute()`，否则会自锁；应把通知、日志和指标更新投递到独立队列。生产代码中建议注入可替换时钟，用伪时钟单测“第 20 个失败打开、超时进入半开、第一个失败立即重开、旧代结果被忽略、并发只放行允许的探测数”。
+
+**容量与基线示例。** 若某接口正常峰值 200 QPS，10 秒窗口约有 2,000 个样本；最小样本 20 只能避免冷启动误判。15% 的错误率阈值在 100 个请求里可能仅因 15 个失败就打开，需与 SLO 和统计置信度一起定。半开放 3 个请求时，如果其中 2 个遇到偶发超时，会再次打开 30 秒；对低 QPS 或延迟抖动大的依赖，可改用“连续失败 + 最小样本”，延长探测间隔，并保留手动复位/灰度放量手段。熔断打开期间应记录被拒绝的请求数，而不是让错误率指标看起来恢复正常。
+
+**验证清单。**
+
+1. 注入真实连接超时和 5xx，核对阈值、半开探测、恢复时刻和上游 QPS 曲线；同时注入 4xx 与主动取消，确认不会误触发。
+2. 用 `-race` 并发调用并覆盖 panic、调用超时、状态切换回调、同步 `State()`；确保迟到结果不会回到当前代际。
+3. 在目标流量模型下校准确认：故障期间上游并发是否被压住、重试预算是否耗尽、是否还保留足够探测流量。不要只看熔断器单测通过。
+4. 监控 `state`、`open_count`、`rejected_total`、`failure_ratio`、`slow_ratio`、`half_open_success/failure`、`in_flight`，并把打开/关闭事件接到告警与变更记录。
+
+来源：[sony/gobreaker v2 文档](https://pkg.go.dev/github.com/sony/gobreaker/v2)、[Envoy circuit breaking](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/circuit_breaking)、[Envoy outlier detection](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier)、[Resilience4j CircuitBreaker 文档](https://resilience4j.readme.io/docs/circuitbreaker)。
+
+### 十、总结
 
 熔断器是微服务高可用架构的必备组件，核心价值在于：
 
@@ -455,3 +487,9 @@ func (s *ResilientService) Call(fn func() (interface{}, error)) (interface{}, er
 - 熔断恢复要渐进，Half-Open逐步放行
 - 降级策略要业务相关，不同接口不同降级方案
 - 监控告警要完善，熔断触发时及时通知
+
+## 相关阅读
+
+- [高并发下的限流算法](/posts/reading/note/quesiton/rate-limiting-algorithms/)
+- [API 网关如何设计](/posts/reading/note/quesiton/api-gateway-design/)
+- [缓存穿透、击穿与雪崩](/posts/reading/note/quesiton/cache-penetration-breakdown-avalanche/)

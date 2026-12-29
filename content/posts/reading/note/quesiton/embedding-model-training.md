@@ -1,6 +1,7 @@
 ---
 title: "Embedding模型如何训练与优化"
 date: 2026-05-10T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -13,7 +14,7 @@ Embedding模型是RAG和语义搜索的基础，如何训练一个高质量的�
 
 ## 回答
 
-Embedding模型将文本映射到高维向量空间，使语义相似的文本在向量空间中距离更近。通用Embedding模型（如text-embedding-ada-002）在特定领域可能效果不佳，领域微调是提升效果的关键。
+Embedding模型将文本映射到高维向量空间，使语义相似的文本在向量空间中距离更近。通用模型在特定领域、术语或非对称检索任务上可能效果不佳，领域微调是提升手段之一。**截至 2026-12 核对**：选型先看任务、语言、最大输入长度、向量维度、是否要求 query/document 前缀、许可证和部署成本；`text-embedding-ada-002` 已是早期模型名，不应作为当前默认基线。不同模型的“相似度分数”可不具可比性，距离函数和归一化方式必须与训练/模型卡一致。
 
 ### 一、Embedding训练的核心方法
 
@@ -26,9 +27,12 @@ Embedding模型将文本映射到高维向量空间，使语义相似的文本�
 正样本(Positive): "机器学习的定义是什么"  → 拉近
 负样本(Negative): "今天天气怎么样"        → 推远
 
-损失函数: InfoNCE
-L = -log(exp(sim(anchor, positive)/τ) / Σexp(sim(anchor, negative_i)/τ))
+损失函数: InfoNCE（一个正样本，其余为负样本）
+L = -log( exp(sim(anchor, positive)/τ)
+           / [exp(sim(anchor, positive)/τ) + Σ_i exp(sim(anchor, negative_i)/τ)] )
 ```
+
+分母必须包含正样本；多个正样本时用多正样本目标或把每个正样本分别计算。`sim` 常用归一化向量的点积（等价于余弦相似度），温度 τ 越小分布越尖、对困难负样本越敏感，但过小会放大噪声和训练不稳定。负样本可来自 batch 内其他样本，也可来自检索器挖出的困难样本；控制它们对总损失的权重，避免大量简单负样本淹没困难负样本。
 
 #### 1.2 困难负样本挖掘
 
@@ -124,6 +128,13 @@ func sqrt32(x float32) float32 {
 }
 ```
 
+这段实现只是按当前模型的余弦相似度取最近邻，不能直接当作“真实困难负样本”：
+
+- 只按字符串全等排除正样本，会漏掉改写、重复、同一答案的不同表述和训练集中未标注的正例；这些伪负例会教模型把正确语义推远。至少按文档 ID/段落 ID 去重，并用独立标注或跨模型复核高危候选。
+- 挖掘器和待训练模型可能是不同版本，甚至教师、学生不同维度；候选分数应标注“由哪个模型挖出”，训练时不要硬编码为监督标签。
+- 候选池应混合 batch 内随机负样本、检索器 top-k 困难样本和去重后的随机样本；全用 top-k 会让模型只擅长区分近邻，损害全局判别力。
+- 按锚点跨 batch 去重、固定正样本，先预处理向量再排序；线上新增文档时定期重挖，避免只围绕旧语料训练。
+
 ### 二、训练数据构造
 
 ```go
@@ -174,9 +185,11 @@ func (b *TrainingDataBuilder) Build() []Triple {
 }
 ```
 
-### 三、知识蒸馏
+`questions[i]` 与 `answers[i]` 必须一一对齐且答案确实回答该问题；不相等下标的 `answers[j]` 只能作为候选负例，仍可能是同义答案或该问题的另一种正确答法。更稳妥的流程是：先按来源/文档切分 train/dev/test 防止同源泄漏，再在训练集内部生成候选对，人工或规则抽检后固定数据版本。QA 对适合问答检索，不覆盖“同一概念的不同表述”“跨语言”“短 query 到长 passage”时，应补充这些类型的正例。
 
-用大模型（Teacher）指导小模型（Student）训练，使小模型获得接近大模型的能力。
+### 三、知识蒸馏（以及常见误写）
+
+用教师模型指导小模型训练，使小模型在日常分布上接近教师表示或排序。下面的 `ComputeLoss` 只比较“单个正样本对的余弦相似度差距”，既没有反向传播，也没有保留教师对多个候选的相对排序；它是概念下的回归目标示例，不是完整蒸馏实现。
 
 ```go
 type DistillationTrainer struct {
@@ -207,10 +220,20 @@ func (t *DistillationTrainer) ComputeLoss(anchor, positive string) float32 {
 }
 ```
 
+实际训练时，学生要能接收梯度并更新可训练参数；监督信号至少有三种等价的常见形式：
+
+1. **表示回归**：在投影层后对齐学生与教师向量，处理维度不同的问题，损失如 `1 - cosine(student, teacher)`；注意投影层只在训练时使用，推理时可能带来额外成本。
+2. **相似度分布蒸馏**：对同一批候选文档，用教师与学生的相似度分布计算 KL 散度（带温度），比只拟合一个正样本分数保留更多“哪些难负例更接近”的信息。
+3. **任务损失联合训练**：蒸馏项加对比损失/排序损失，权重在验证集选。若教师模型与领域标签冲突，以人工标注/真实点击为最终目标，蒸馏只是正则和加速。
+
+教师模型只被前向调用，不需要“教授模型可用的全部知识”；小模型是否接近教师、是否在目标任务上提升都要单独评估，不能从训练损失直接推断。
+
 ### 四、Embedding质量评估
 
 ```go
 package embedding
+
+import "math"
 
 type EvaluationResult struct {
 	MRR       float32
@@ -235,9 +258,14 @@ func NewEvaluator(embedder Embedder) *Evaluator {
 }
 
 func (e *Evaluator) Evaluate(pairs []QueryDocPair) *EvaluationResult {
-	var totalMRR, totalR1, totalR5, totalR10 float32
+	var totalMRR, totalR1, totalR5, totalR10, totalNDCG float32
+	var evaluated int
 
 	for _, pair := range pairs {
+		if len(pair.Relevant) == 0 {
+			continue // 没有相关文档的 query 不能计算召回；单独计数报警
+		}
+		evaluated++
 		queryVec := e.embedder.Embed(pair.Query)
 
 		type scored struct {
@@ -267,63 +295,87 @@ func (e *Evaluator) Evaluate(pairs []QueryDocPair) *EvaluationResult {
 			}
 		}
 
-		if len(all) > 0 && all[0].relevant {
-			totalR1++
-		}
-
-		relevantInTop5 := 0
-		for i := 0; i < min(5, len(all)); i++ {
-			if all[i].relevant {
-				relevantInTop5++
+		// Recall@K：Top-K 中命中的相关文档数 / 该 query 的全部相关文档数。
+		totalRelevant := float32(len(pair.Relevant))
+		for k := 1; k <= 10 && k <= len(all); k++ {
+			if !all[k-1].relevant {
+				continue
 			}
-		}
-		if relevantInTop5 > 0 {
-			totalR5++
+			switch {
+			case k <= 1:
+				totalR1 += 1 / totalRelevant
+			}
+			if k <= 5 {
+				totalR5 += 1 / totalRelevant
+			}
+			totalR10 += 1 / totalRelevant
 		}
 
-		relevantInTop10 := 0
+		// NDCG@10（二值相关性）：每个相关文档的增益为 1。
+		var dcg, idcg float32
 		for i := 0; i < min(10, len(all)); i++ {
 			if all[i].relevant {
-				relevantInTop10++
+				dcg += 1 / float32(math.Log2(float64(i+2)))
 			}
 		}
-		if relevantInTop10 > 0 {
-			totalR10++
+		for i := 0; i < min(10, len(pair.Relevant)); i++ {
+			idcg += 1 / float32(math.Log2(float64(i+2)))
+		}
+		if idcg > 0 {
+			totalNDCG += dcg / idcg
 		}
 	}
 
-	n := float32(len(pairs))
+	n := float32(evaluated)
+	if n == 0 {
+		return &EvaluationResult{}
+	}
 	return &EvaluationResult{
 		MRR:       totalMRR / n,
 		RecallAt1:  totalR1 / n,
 		RecallAt5:  totalR5 / n,
 		RecallAt10: totalR10 / n,
+		NDCGAt10:  totalNDCG / n,
 	}
 }
 ```
 
+上面的 `RecallAtK` 才是“命中比例”，旧实现统计的其实是一次以上命中，即 `HitRate@K`；在存在多个相关文档时两者会差很多。评测还应注意：
+
+- 所有 query 的相关文档集合要尽量完整；如果只把少量已标注文档放入候选池，指标会偏乐观。构建固定的全库候选集或池化评测集（pooling），并单独报告标注遗漏率。
+- 指标应连同检索延迟、索引内存、向量维度/模型版本、每 query 成本一起报告。低延迟模型有时比高维大模型更划算；MTEB 上的平均排名不等于本领域结果，见 [MTEB](https://arxiv.org/abs/2210.07316) 与 [BEIR](https://arxiv.org/abs/2104.08663)。
+- 与基线做配对比较，按 query 计算差值后做 bootstrap 置信区间；切分数据时避免同一文档或模板跨集合泄漏。小样本差值不显著时，不用“提升 5%”这类确定说法。
+- 如提供多语言、指令前缀、Matryoshka 截断维度或多向量能力，分别测各配置，不要把训练时的默认配置和后处理裁剪混在一起。
+
 ### 五、优化策略总结
 
-| 策略 | 原理 | 效果 |
+| 策略 | 原理 | 效果与边界 |
 |------|------|------|
-| 困难负样本 | 选取语义相似但非正样本的负样本 | 召回率提升5-15% |
-| 多正样本 | 同一锚点配多个正样本 | 提升训练稳定性 |
-| 温度系数 | 控制softmax的平滑度 | 影响训练难度 |
-| 知识蒸馏 | 大模型指导小模型 | 小模型达到大模型90%+效果 |
-| 指令微调 | 加入任务描述前缀 | 支持多任务Embedding |
+| 困难负样本 | 选取语义相似但非正样本的负样本 | 往往比随机负样本更有效，但取决于去噪与质量；不保证固定提升 |
+| 多正样本 | 同一锚点配多个正样本 | 减少把同义表达误当负例，提升稳定性 |
+| 温度系数 | 控制softmax的平滑度 | 影响梯度集中度，需与学习率、batch 一起调 |
+| 知识蒸馏 | 用教师表示/相似度分布约束学生 | 可缩小模型，但保留率随任务和压缩率变化，必须对照教师 |
+| 指令/任务前缀 | 用 query/passage 或任务描述区分不对称检索 | 是否有效取决于基座与训练方式，不能随意添加 |
 
 ### 六、总结
 
 Embedding模型的质量直接决定RAG系统的上限。**核心优化路径**：
 
-1. **数据**：高质量领域数据 + 困难负样本挖掘
-2. **训练**：对比学习 + 温度系数调优
-3. **蒸馏**：大模型知识迁移到小模型
-4. **评估**：MRR/Recall/NDCG多指标评估
-5. **迭代**：线上Bad Case分析 → 数据补充 → 重新训练
+1. **数据**：高质量领域数据 + 去重且可信的困难负样本
+2. **训练**：对比学习 + 温度/学习率/batch 联合调优
+3. **蒸馏**：在确有部署收益时，用表示回归或分布蒸馏压缩模型
+4. **评估**：Hit/Recall/MRR/NDCG 与成本、延迟一起评估；对照基线 + 领域 held-out
+5. **迭代**：线上 Bad Case 分析 → 数据补充 → 可回滚的重新训练与增量索引
 
-**行业实践**：
-- **BGE**：BAAI开源，中文效果最好
-- **E5**：微软开源，多语言
-- **GTE**：阿里开源，支持多长度
-- **Sentence-Transformers**：最流行的训练框架
+**常见模型族与工具（不是排名）**：
+- **BGE**：BAAI 开源模型族，含多语言和多粒度变体；是否适合中文任务以本领域评测为准。
+- **E5**：面向文本嵌入的预训练方法及模型族，常用于多语言检索；注意模型卡要求的 query/passage 前缀。
+- **Sentence-Transformers / PEFT**：训练和部署工具，支持对比学习、蒸馏与参数高效微调；见 [Sentence-Transformers 语义检索文档](https://sbert.net/examples/sentence_transformer/applications/semantic-search/)。
+
+### 七、验证与工程注意（截至 2026-12）
+
+- **训练数据**：每条样本至少保留 `query`、正样本 ID、候选负样本 ID、来源、去重哈希和切分；同一文档的多个 chunk 不应跨 train/test。对隐私数据只保留必要的脱敏文本或哈希。
+- **损失计算**：多卡时 batch 内负样本要跨卡 all-gather，并小心重复样本造成假负例；对称的 query→doc 与 doc→query 损失是否都启用，要看任务方向。
+- **模型输出**：有些模型要求 `normalize_embeddings=True`，有些用点积更好；更换归一化、维度、前缀或 pooling 方式后，旧索引要重建且做影子对照。
+- **评测集**：至少分为 in-domain、跨域、短 query→长文档、否定/数字/专有名词等分层；报告每层样本数和失败样例，避免只报平均分。
+- **相关阅读**：[向量数据库索引选择](/posts/reading/note/quesiton/vector-database-index/)、[RAG 系统设计](/posts/reading/note/quesiton/rag-system-design/)、[大模型微调方案选择](/posts/reading/note/quesiton/llm-finetuning-selection/)。

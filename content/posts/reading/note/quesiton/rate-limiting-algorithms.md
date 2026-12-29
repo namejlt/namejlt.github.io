@@ -1,6 +1,7 @@
 ---
 title: "高并发下的限流算法如何设计与实现"
 date: 2026-05-10T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -103,7 +104,7 @@ func (l *FixedWindowLimiter) Allow() bool {
                 [格2][格3][格4][格5][格6]  ← 滑动后
 ```
 
-**为什么能解决临界问题**：滑动窗口的统计范围始终覆盖最近一个完整窗口期，不会出现"两个半窗口叠加"的问题。格子的粒度越细，限流越平滑。
+**边界与近似性**：按小格子滚动的计数器不会出现固定窗口到期时“整窗清零”，但格子是离散的，求和的是“当前格 + 前面若干整格”，并非精确的任意时刻滑动区间。格子越细越平滑，内存/更新成本越高；要精确统计最近 W 内每个请求，需要滑动日志（保存每条请求时间戳或近似压缩），以 O(limit) 内存换取精确性。示例实现中清错槽位会把新格也清掉，下面已修正。
 
 **Go实现**：
 
@@ -174,11 +175,11 @@ func (l *SlidingWindowLimiter) advanceSlots(currentSlot int64) {
 			l.counters[i] = 0
 		}
 	} else {
-		for i := int64(0); i < diff; i++ {
-			idx := (currentSlot - int64(l.slots) + i) % int64(l.slots)
-			if idx >= 0 {
-				l.counters[idx] = 0
-			}
+		// 只清除 lastSlot 之后、currentSlot 之前已经滑出窗口的槽；
+		// 原示例清的是 (currentSlot-slots) 起始的槽，会误清当前/其他有效槽。
+		for i := int64(1); i <= diff; i++ {
+			idx := (l.lastSlot + i) % int64(l.slots)
+			l.counters[idx] = 0
 		}
 	}
 
@@ -199,7 +200,7 @@ func (l *SlidingWindowLimiter) advanceSlots(currentSlot int64) {
             └─────────┘
 ```
 
-**核心特征**：**强行平滑流量**。不管输入流量多突发，输出永远是匀速的。这意味着即使系统有空闲处理能力，也不能加速处理积压的请求。
+**核心特征（取决于实现语义）**：真正的漏桶整形器把请求放进有界队列，以固定速率出队执行，所以输出匀速、不能利用空闲容量追回积压；但下面的计数式实现只判断“水位是否还能再加 1”，返回 true 并不延迟请求。它是速率计量/准入器，允许在容量内突发，不能单独保证下游实际收到的请求匀速。需要匀速执行就必须接入队列和调度器，并在队列满时拒绝或返回等待时间。
 
 **Go实现**：
 
@@ -263,7 +264,7 @@ func (l *LeakyBucketLimiter) Allow() bool {
             └─────────┘
 ```
 
-**与漏桶的本质区别**：令牌桶**允许突发流量**。如果桶中积累了N个令牌，那么瞬间可以处理N个请求，之后恢复到平均速率。这使得令牌桶在保证平均速率的同时，不会浪费系统的瞬时处理能力。
+**与漏桶的区别**：令牌桶用“先可用令牌”允许突发流量。若桶最多存 B 个令牌、初始为满桶，则从空载开始任意时间长度 T（包含瞬间 T=0）最多可通过 `B + R×T` 个请求（边界取整、忽略浮点误差），之后回复到平均速率 R；这不会突破瞬时容量 B，但也不是严格匀速。漏桶整形器若无积压队列，输出被固定服务率限制；计量式漏桶与令牌桶在“容量内允许突发”这一点上很接近，具体看计数和出队实现。
 
 **Go实现**：
 
@@ -326,18 +327,18 @@ func (l *TokenBucketLimiter) Wait(n int) {
 }
 ```
 
-**适用场景**：大多数互联网场景的限流，如API网关、微服务间调用限流。Guava RateLimiter、Nginx limit_req均采用令牌桶。
+**适用场景**：大多数互联网场景的速率限制，如 API 网关、微服务间调用限流。Guava `RateLimiter` 提供按配置速率发放 permit 的语义；Nginx `limit_req` 官方明确采用 leaky bucket，不能用它来证明“Nginx 是令牌桶”。两者都要看 burst 参数怎样影响立即通过量。
 
 ### 三、四种算法对比
 
 | 维度 | 固定窗口 | 滑动窗口 | 漏桶 | 令牌桶 |
 |------|---------|---------|------|--------|
-| 平滑性 | 差（临界突变） | 较好 | 极好（绝对匀速） | 好（允许突发） |
-| 突发流量处理 | 不支持 | 部分支持 | 不支持 | 支持 |
+| 平滑性 | 差（窗口边界最多约 2 倍配额） | 较好但为格子近似 | 整形器匀速；计量器不延迟 | 允许容量内突发，平均速率受限 |
+| 突发流量处理 | 固定窗口边界可形成突发 | 受格子粒度影响 | 整形器可排队；计量器取决于容量 | 支持，最多 B 个令牌后按 R 补充 |
 | 实现复杂度 | 低 | 中 | 中 | 中 |
 | 内存消耗 | 极低 | 中（需存格子） | 极低 | 极低 |
 | 精确度 | 低 | 高 | 高 | 高 |
-| 典型应用 | 简单配额限制 | Sentinel | 第三方API调用 | API网关、Guava |
+| 典型应用 | 简单配额限制 | Sentinel 的统计窗口 | Nginx `limit_req`、第三方 API | API 网关、Guava RateLimiter |
 
 ### 四、分布式限流
 
@@ -350,11 +351,21 @@ package ratelimit
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 )
+
+func newRequestMember() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
 
 type RedisSlidingWindowLimiter struct {
 	client *redis.Client
@@ -373,35 +384,9 @@ func NewRedisSlidingWindow(client *redis.Client, key string, limit int, window t
 }
 
 func (l *RedisSlidingWindowLimiter) Allow(ctx context.Context) (bool, error) {
-	now := time.Now().UnixMilli()
-	windowStart := now - l.window.Milliseconds()
-
-	pipe := l.client.Pipeline()
-
-	pipe.ZRemRangeByScore(ctx, l.key, "0", fmt.Sprintf("%d", windowStart))
-
-	pipe.ZCard(ctx, l.key)
-
-	member := fmt.Sprintf("%d:%d", now, now%1000)
-	pipe.ZAdd(ctx, l.key, &redis.Z{
-		Score:  float64(now),
-		Member: member,
-	})
-
-	pipe.Expire(ctx, l.key, l.window+time.Second)
-
-	results, err := pipe.Exec(ctx)
-	if err != nil {
-		return false, err
-	}
-
-	count := results[1].(*redis.IntCmd).Val()
-
-	if count >= int64(l.limit) {
-		return false, nil
-	}
-
-	return true, nil
+	// Pipeline 只减少往返，不提供原子性；而且原示例在检查之前就 ZADD，
+	// 被拒绝的请求也会占住窗口。生产实现直接使用下面的 Lua 脚本。
+	return l.AllowWithLua(ctx)
 }
 ```
 
@@ -430,7 +415,9 @@ return 1
 
 func (l *RedisSlidingWindowLimiter) AllowWithLua(ctx context.Context) (bool, error) {
 	now := time.Now().UnixMilli()
-	member := fmt.Sprintf("%d:%d", now, now%10000)
+	// 同一毫秒可能有很多请求；只用 now%10000 或自增序号会让同毫秒成员撞名，
+	// ZADD 更新已有成员，计数少算从而超发。每次请求用独立随机成员。
+	member := fmt.Sprintf("%d:%s", now, newRequestMember())
 
 	result, err := l.client.Eval(ctx, slidingWindowScript,
 		[]string{l.key},
@@ -471,13 +458,49 @@ func (l *RedisSlidingWindowLimiter) AllowWithLua(ctx context.Context) (bool, err
 | 降级处理 | 返回缓存数据或默认值 | 推荐系统、搜索 |
 | 匀速排队 | 控制请求匀速通过 | 消息消费 |
 
-### 七、总结
+### 七、截至 2026-12 核对：先决定拒绝还是排队，再选算法
+
+**Nginx 的真实语义。** `limit_req` 官方文档明确写的是 leaky bucket：超速率请求会被延迟到按配置速率处理，延迟请求数超过 `burst` 后按 `limit_req_status` 拒绝（默认 503，可改为 429）。`burst` 默认 0；`nodelay` 让 burst 内请求立即处理、超出后拒绝；`delay=N` 指定超过多少后才开始延迟。它不是“令牌桶 + 固定阈值”的同义词。状态在共享内存中按 key 保存；zone 内存耗尽会按 LRU 移除状态，连新状态都放不下时请求失败。官方给出 64 位平台每状态约 128 字节、1 MB 约 8 千个状态的数量级，设计多少 IP/租户要按 key 基数扩大 zone，并监控 zone 状态淘汰。多个 `limit_req` 可以叠加（如每 IP 与每虚拟主机各一个 zone），效果是同时受限而不是取其一。
+
+**固定窗口、滑动日志、滑动计数不要混称“精确”。**
+
+- 固定窗口状态 O(1)，但在窗口边界附近，任意长度为 W 的区间最多可包含两个窗口各 B 次，即约 2B；跨节点时按 `floor(unix_ms/W)` 分桶还会有时钟偏斜。
+- 滑动日志（每请求一个时间戳/member）能精确判断 `(now-W, now]` 内的请求数，代价是每个 key 最多存 B 条记录，突增时 Redis ZSET 的内存与垃圾回收成本不可忽略。成员必须唯一；`now%1000` 或“毫秒时间戳当唯一成员”都会在同毫秒覆盖，导致漏计超发。上面的 Lua 已在加成员前计数，因此被拒绝的请求不占窗口；用 Pipeline 先 add 后检查的版本既不原子，也会让失败请求消耗配额。
+- 滑动计数/多格窗口是近似：每格只保存计数，边界处按整格保留或丢弃，最坏会多宁可拒绝或少量少计，误差随格数减少而减小；它不能证明精确实时窗口。Sentinel 的实时指标窗口也基于时间桶统计，把它当“精确每请求时间窗”会误导容量规划。需要精确时明确写下约定、存储成本和时钟来源。
+
+**令牌桶不是无限突发。** 速率 R、容量 B 的令牌桶在空桶/满桶初始状态下，允许的短期峰值为 B，长期平均不超过 R（忽略取整）。B 越大，对瞬时突发越宽容，但会让下游数据库在冷启动时立刻承受 B 个并发；网关 QPS 限流之外还要限制并发/队列，否则 B 个慢请求就能占满连接。一个实用计算是：入口 1,000 QPS、平均响应 300ms，平均需要 300 个并发槽；如果数据库连接池预算只有 50，就不能让 300 个请求同时进入数据库，应把入口速率或超时压到可承受范围，或把请求排队并限制等待时间。`Wait` 轮询 sleep 10ms 的实现既不保证公平，也不尊重上下文取消，更不能用固定 sleep 代替预约式等待。
+
+**Redis 限流的正确原子边界与集群限制。**
+
+- 每个 key 的 Lua 脚本应把“清理过期成员 → 计数 → 条件添加 → 设置 TTL”放进同一次原子执行；单 key 的操作在 Redis 中串行，但跨 key 的 Lua 在 Redis Cluster 中需要落在同一 hash slot，应按租户路由或使用 hash tag。不要把多个限流 key 随意放进同一脚本。
+- 脚本以应用传入的 `now` 作为时间会产生跨实例时钟偏差；即使 NTP 同步，也可能出现慢时钟节点把已过期成员留在窗口里（更严格）或快时钟节点提前清理（更宽松）。对严格全局配额，应让所有节点使用同一时间源/Redis 服务时间并按引擎行为验证；否则宁可加合理时钟偏差容限。Redis 故障转移还可能丢失最近写入的限流状态，导致短暂放量，需设计 fail-open/fail-closed 策略。
+- Redis 集群中热点租户的所有请求都命中一个 key，这个 key 所在节点成为瓶颈；按租户/桶分散会丢掉严格的全局上限。若采用“本地令牌预取 + 全局余量”，每个实例必须从全局领取配额并设置有效期、返还余量，不能每个实例各自补满后宣称全局限 R。
+- 本地令牌桶在 Redis 不可用时是否 fail-open 取决于接口：登录/搜索限流可短暂按本地上限 fail-open，交易/扣款等保护资源建议 fail-closed 或更严格本地降级。无论哪种都记录降级次数和持续时长；不能用“有本地限流”掩盖全局超卖。
+
+**维度、成本与观测。** IP 限流在 NAT、IPv6 轮换、移动网络下会误伤或绕过；登录后按用户/租户/API key 限流通常更稳定，但不能把不可信 `X-Forwarded-For` 当身份。按路由/方法计不同成本（例如导出、搜索、写接口按权重扣令牌），并限制并发大请求/慢接口。指标按规则而非完整 key 聚合：通过/拒绝、延迟、配额余量、Redis 错误与超时、重试占比、429/503 比例、被限流请求的重试次数。客户端收到 429 应尊重 `Retry-After` 并退避，否则网关的重试会变成新的流量尖峰。
+
+**可验证的边界测试。**
+
+1. 固定窗口在边界两侧连续发 B、B 次，确认允许在任意 W 内最多约 2B；若要求严格不超过 B，改滑动日志/计数或采用相对满足速率的 leaky bucket/令牌桶。
+2. 令牌桶测 B=0、B=1、B=10、R=0.5：冷启动可立即通过多少、补满需多久、`AllowN(n)` 不足时是否错误丢令牌；补零/负参数应构造时拒绝。漏桶计数式与“实际延迟执行”分别测，确认测试测的是速率还是排空队列。
+3. 多节点并发同 key：请求总数超过限值时只允许恰好限值进入（若算法规定窗口内 B），检查成员唯一、Lua 原子、时钟偏差、集群路由；在 Redis 超时、主从切换、网络分区时验证 fail-open/closed 与恢复。
+4. 压测参数组合并观察数据库/下游并发、p99、队列深度与内存；不要只测单机 `Allow` 的纳秒级耗时，因为真实瓶颈通常是 Redis RTT、集中热点和上游慢请求。
+
+来源：[Nginx ngx_http_limit_req_module](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)、[Guava RateLimiter](https://guava.dev/releases/snapshot-jre/api/docs/com/google/common/util/concurrent/RateLimiter.html)、[Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)、[Redis EVAL](https://redis.io/docs/latest/commands/eval/)、[RFC 6585: 429 Too Many Requests](https://www.rfc-editor.org/rfc/rfc6585)。
+
+### 八、总结
 
 限流算法的选择取决于业务特征：
 
 - **需要允许突发流量**（大多数互联网场景）→ **令牌桶**
-- **需要严格匀速**（第三方API调用、日志写入）→ **漏桶**
-- **需要精确统计**（监控、计费）→ **滑动窗口**
+- **需要严格匀速或排队整形**（第三方 API 调用、日志写入）→ **整形漏桶**（带队列与速率调度；Nginx `limit_req` 是 leaky bucket）
+- **需要较平滑且可控内存的速率估计** → **滑动窗口计数/多格**；确需精确逐请求判断时用滑动日志并接受 O(B) 内存/清理成本
 - **简单配额限制**（每日调用次数）→ **固定窗口**
 
-在分布式环境中，基于Redis + Lua的滑动窗口限流是最常用的方案，兼顾了精确性和原子性。对于性能要求极高的场景，可以采用本地限流 + 全局限流的两级架构，本地限流作为快速过滤，全局限流作为精确控制。
+分布式限流常用 Redis + Lua 做单 key 原子操作，但“原子”只意味着脚本不被打断，不自动提供跨 key 的全局配额、精确时钟或对 Redis 故障的可用性；限流还必须覆盖下游并发与排队上限。采用本地 + 全局两级时，必须设计本地配额的领取、过期、返还和降级策略，不能让每个实例独立放宽上限后声称全局仍然精确。
+
+## 相关阅读
+
+- [API 网关如何设计](/posts/reading/note/quesiton/api-gateway-design/)
+- [高可用架构中的熔断器](/posts/reading/note/quesiton/circuit-breaker-design/)
+- [数据库连接池如何设计与实现](/posts/reading/note/quesiton/database-connection-pool/)

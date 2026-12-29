@@ -1,6 +1,7 @@
 ---
 title: "AI Agent-deepseek-harness插件开发012 原理篇②：设计哲学与六个核心抽象"
 date: 2026-10-20T09:40:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/Agent"]
@@ -9,175 +10,210 @@ tags: ["AI", "Agent", "DeepSeek Harness", "插件开发", "dsh", "Cordis", "架�
 
 ## 概述
 
-读完 001–010 你能写出能跑的插件，但写不出**该这么写**的插件。差别在抽象：知道 `ctx.tools.register` 是"调用一个方法"，和知道"你正在往一个可撤销的作用域里登记一条契约"，会导出完全不同的代码。
+读完 001–010 你能写出能跑的插件，但写不出**该这么写**的插件。差别在抽象：知道 `ctx.tools.register` 是“调用一个方法”，和知道“你正在往一个可撤销的作用域里登记一条契约”，会导出完全不同的代码。
 
-本篇只讲设计与边界，不讲语法。六个抽象：**Context、Fiber、Service、Event、Session、ToolDefinition**。每个都回答三个问题：它解决什么、它的边界在哪、越界的典型症状是什么。
+本篇讲设计与边界，语言控制在 0.4.0-rc.2 的真实接口上。六个抽象：**Context、Fiber、Service、Event、Session、ToolDefinition**。每个都回答：它解决什么、边界在哪、越界的典型症状是什么。
 
-## 一、总纲：无特权内核
+> **版本基线**：以本机 `@deepseek-ai/dsh@0.4.0-rc.2` 安装文档与源码核对，日期 **2026-12-29**。核对包包括 `@deepseek-ai/cordis@4.3.0`、`dsh-tools`、`dsh-agent`、`dsh-agent-loop`、`dsh-session`、`dsh-session-store`。
 
-Cordis 内核只做四件事，全部以服务形式挂在 `ctx` 上：
+## 一、总纲：插件化内核
+
+Cordis 内核提供的是一组服务，而不是一整套业务能力。当前 `Context` 的主要成员是：
 
 ```ts
 export interface Context {
-  events: EventsService     // 事件总线（ctx.on / ctx.emit / ctx.bail / ...）
-  logger: LoggerService     // ctx.logger(name)
-  reflect: ReflectService   // 服务读写与代理拦截（ctx.get / ctx.provide）
-  registry: RegistryService // 插件注册（ctx.plugin / ctx.inject）
-  root: this                // 根上下文
-  baseUrl?: string          // 解析相对模块说明符的基准
+  events: EventsService       // ctx.on / ctx.emit / ctx.parallel / ctx.serial / ctx.bail / ctx.waterfall
+  logger: LoggerService       // ctx.logger(name)
+  reflect: ReflectService     // ctx.get / ctx.provide / ctx.set 等反射能力
+  registry: RegistryService   // ctx.plugin / ctx.inject
+  std: Namespace<this, 'std'> // std:* 命名空间服务
+  fiber: Fiber                // 当前上下文所属的生命周期实例
+  baseUrl?: string            // 解析相对模块说明符的基准
 }
 ```
 
-除此之外**没有任何内置能力**：模型接入是 `dsh-llm-deepseek-api-key` 插件，文件系统是 `dsh-fs-sandbox` 插件，shell 是 `dsh-shell-*` 插件，会话是 `dsh-session` 插件，**连 Agent 主循环本身都是 `dsh-agent-loop` 插件**。
+根上下文用 `ctx[Context.root]` 取得，不是旧版文章里的 `ctx.root` 普通属性。除此之外，模型接入、文件系统、shell、会话、工具注册表、Agent 主循环都是插件：
 
-这条设计带来三个硬后果，写插件时必须认账：
+- `dsh-tools` 提供注册表和共享执行管线；还要挂载 `dsh-tool-registry-native` 或 `dsh-tool-registry-ptc` 根注册表；
+- `dsh-session-store` 提供 `ctx.sessions`，`dsh-session-data-persisted` 提供 `ctx.sessionData`，持久化后端再单独挂；
+- `dsh-agent` 提供 `ctx.agents` 与 Agent 接口，`dsh-agent-loop` 是具体驱动器；
+- `dsh-fs-local` / `dsh-fs-sandbox` 提供 `ctx.fs`，`dsh-sandbox-local` 提供执行约束。
 
-1. **你不能假设任何服务存在**。连 `ctx.tools` 都可能不在——没挂 `dsh-tools` 的组合里它就不存在。所以一切跨包依赖都要 `inject` 声明（002 篇）。
-2. **框架没有"特权 API"给你开后门**。想影响工具调用，只能走 `dsh-tools` 公开的流水线事件；想影响提示词，只能走 `dsh-system-prompt` 的注册接口。
-3. **同一份代码能跑在不同表层**。`web`/`headless`/`acp`/`sdk`/`sdk-minimal` 是不同 bundle 组合，插件不感知差别——这是插件化最实际的收益。
+这条设计带来三个必须认账的后果：
+
+1. **不能假设任何服务存在**。`ctx.tools` 要挂载工具服务与根注册表；`ctx.agents` 要挂载 `dsh-agent`，再配合 `dsh-agent-loop` 才能运行模型请求。跨包依赖一律通过 `inject` 声明，可选依赖用 `ctx.get('service')` 查询。
+2. **没有绕过公开契约的特权 API**。工具调用要遵守 `dsh-tools` 的管线事件，Agent 生命周期要遵守 `agent/*` 事件，提示词贡献走系统提示词服务。
+3. **同一份代码可以出现在不同表层**。`web`、`headless`、`acp`、`sdk`、`sdk-minimal` 是不同 profile/bundle 组合；插件应只依赖自己声明的服务，不感知宿主是哪一种入口。
 
 ## 二、Context：作用域，而不是全局对象
 
-`Context` 是一个 **Proxy**（`ReflectService.handler`），属性读取走服务解析，写入走服务注册检查。它的核心不是"容器"，而是**作用域**：
+`Context` 是一个 Proxy。属性读取优先走服务解析，写入走 `provide`/accessor 检查。它的核心不是“容器”，而是**当前插件能看见的世界**：
 
 ```ts
-ctx.extend(meta)              // 派生上下文：原型继承 + 覆盖若干自有属性
+ctx.extend(meta)              // 派生上下文：原型继承 + 覆盖元数据
 ctx.isolate(name, label?)     // 为某个服务名派生独立解析作用域
-ctx.intercept(name, config)   // 为下层插件注入该服务的拦截配置
+ctx.intercept(name, config)   // 为下层插件注入该服务的拦截元数据
 ```
 
-边界条件（都是实际会咬人的）：
+边界条件：
 
-- **`isolate` 是按服务名隔离，不是按插件隔离**。`ctx.isolate('shell')` 之后，这个子树里 `ctx.shell` 解析到另一份实现；子树外的插件完全不受影响。这是"同一进程跑两套 shell"的唯一正路。
-- **`intercept` 影响的是配置解析，不是服务实例**。服务实现若声明了 `Config.merge`，拦截配置按"离根越近越先"合并；没有 `merge` 就是 `Object.assign` 浅合并（`Service[symbols.resolveConfig]`）。
-- **代理读取未提供/未注入的服务会报错，不是 `undefined`**。`ctx.get('name')` 才是"可能没有"的查询姿势；`ctx.name` 是"我声明过，必须有"的姿势。二者混用是 `Cannot read properties of undefined` 之外另一类高频事故——详见 002/004 的修订段。
-- **`ctx.root` 是共享根**：跨插件通信不要靠模块级单例，靠 `root` 上的服务或事件。
-
-> 心智模型：`ctx` 不是"全局 app 对象"，而是"**我这个插件在这个作用域里能看见的世界**"。你在 `apply(ctx)` 里拿到的那份 `ctx`，是框架为你的 Fiber 特化的视图。
+- **`isolate` 按服务名隔离，不是按插件隔离**。程序化 API 的 `label` 是 `symbol`（默认新建唯一符号）；同一个 label 可把多个 `isolate()` 子树接到同一服务域。YAML 的字符串标签由 Loader 映射到对应作用域。隔离后，在提供方出现前读取该服务会报错，不会回退到父作用域。
+- **`intercept` 影响服务的拦截元数据，不替换服务实例**。当前实现由服务的 `[Service.mergeIntercept](...values)` 合并元数据，读取时走 `[Service.resolveIntercept]()`；默认合并是浅 `Object.assign`。需要字段级合并时由服务自己覆写 `mergeIntercept`。
+- **代理读取未注入的服务会抛错**。`ctx.get('name')` 是“可能没有”的查询，默认只返回 active 提供方；`ctx.name` 是“我通过 inject 声明过”的读取。二者混用会造成两类不同故障：`ctx.get` 返回 `undefined` 后空引用，或未声明 inject 时得到 `cannot get property ... without inject`。
+- **`agent.ctx` 作用域是插件最常用的隔离单元**。在 `agent.ctx` 上注册的工具、提示词、监听器随 Agent 销毁而撤销；如果同时从外层插件保存 disposer，要注意“两个所有者”都可能在各自生命周期结束它。
 
 ## 三、Fiber：一次装载的生命周期实例
 
-一个插件被加载一次，就产生一个 Fiber。它持有：配置、依赖声明、状态机、**以及一棵 effect 树**。
+一个插件被加载一次，就产生一个 Fiber。它持有配置、依赖、状态、effect 树与取消信号。
 
 ```
 PENDING ──(依赖就绪)──▶ LOADING ──(apply 返回)──▶ ACTIVE
    ▲                        │
-   │                        └──(抛错)──▶ FAILED
-   └──(依赖变化，epoch 重算)────────────────┘
-ACTIVE ──(卸载/更新/HMR)──▶ UNLOADING ──(effect 全部结算)──▶ DISPOSED
+   │                        ├──(配置/启动异常)──▶ FAILED
+   │                        │
+   │                        └──(disable/unload)──▶ UNLOADING ──(effect 结算)──▶ DISPOSED
+   │
+   └──(依赖/配置变化，重算 epoch)──┘
 ```
 
-（`FiberState` 枚举的真实顺序是 `PENDING=0, LOADING=1, ACTIVE=2, FAILED=3, DISPOSED=4, UNLOADING=5`，编号本身没有语义，别拿它做比较。）
+`FiberState` 枚举顺序为 `PENDING=0, LOADING=1, ACTIVE=2, FAILED=3, DISPOSED=4, UNLOADING=5`；顺序不是可比较的业务优先级。
 
 三条容易误解的语义：
 
-1. **"可逆注册"不是靠插件自觉，是靠 effect 所有权**。`ctx.on()`、`ctx.tools.register()`、`ctx.provide()`、`ctx.plugin()` 内部都登记成当前 Fiber 的 effect；卸载 = 逆序结算 effect 树。你自己 `new` 出来的东西不在树里，所以必须 `ctx.effect()` 手动接管。
-2. **失败不是终点，但也不是自动重试**。`apply` 抛错→`FAILED`，Fiber 记下 `_error` 并把 epoch 置为 `INACTIVE`；**只有当依赖集合再次变化（服务重新提供、`update()` 改配置、HMR 重载）时才会重新尝试**。所以"我的插件报错了，改完源码却没反应"通常是你既没触发 epoch 变化、也没配 HMR `root`。
-3. **子插件是父的 effect**。`ctx.plugin(child)` 返回的 Fiber 把"自己的 dispose"登记在父 Fiber 上，撤回是递归的、且父的 `dispose()` 会等所有异步处置器结算（`inertia` 循环）。
+1. **注册的可逆性靠所有权**。`ctx.on()`、`ctx.tools.register()`、`ctx.provide()`、`ctx.plugin()` 都登记为当前 Fiber 的 effect；卸载时按逆序结算，异步 disposer 会被等待。自己 `new` 的定时器、连接、子进程不在 effect 树里，必须用 `ctx.effect()` 接管。
+2. **失败不是自动重试**。`apply` 或配置抛出后进入 `FAILED`；只有依赖集合变化、配置更新或 HMR/重组触发新的 epoch 才会重新尝试。可选条目失败通常只产生警告；required 条目启动失败会终止启动。`await ctx.plugin()` 的 Promise 语义是这次激活/失败的结果，不是“以后永远成功”的保证。
+3. **子插件是父 effect**。`ctx.plugin(child)` 的 Fiber disposer 登记在父 Fiber 上；父卸载会先停止并等待子插件的清理。`ctx.fiber.signal` 会在 Fiber 开始卸载时 abort，长任务应观察它或自己管理的 `AbortSignal`。
 
 ## 四、Service：能力的命名挂载
 
-服务 = "在某个作用域里，用一个名字暴露一个对象"。它同时是三件东西：**依赖注入的键**、**能力替换的接缝（seam）**、**配置拦截的锚点**。
+服务 = “在某个隔离作用域里，用一个名字暴露一个对象”。它同时是**依赖注入键**、**能力替换的接缝**和**配置/元数据拦截的锚点**。
 
 ```ts
-export default class Metrics extends Service {
-  static inject = ['tools']            // 类插件也可以声明依赖
+import { Service, type Context } from '@deepseek-ai/cordis'
+
+export class Metrics extends Service {
+  static inject = ['tools']
+
   constructor(ctx: Context) {
-    super(ctx, 'metrics')              // 内部调用 ctx.reflect.provide(name, this)
+    super(ctx, 'metrics') // 立即注册，随所在 Fiber 卸载而撤销
   }
-  record(name: string, v: number) { /* ... */ }
+
+  record(name: string, value: number): void {
+    // ...
+  }
 }
 ```
 
-设计要点：
+设计要点与当前限制：
 
-- **服务名就是 API 版本**。`ctx.tools` 上有什么方法、语义如何，是跨包契约。加方法比改语义安全得多。
-- **一个作用域里同名服务只能有一个提供者**。`dsh-base` 的已知限制写得很直白：在沙箱化文件系统提供方（`fs-sandbox`）之上再挂 `fs-local`，两者抢注 `ctx.fs`，**profile 直接加载失败**。这是"服务是单例"的代价，也是可预测性的来源。
-- **替换实现要用 isolate 或分层，不是覆盖注册**。想给某个子树上另一份实现，`ctx.isolate('fs')`；想给所有人换实现，换掉那一行 patch。
-- **可选能力用"可空服务 + `ctx.get()`"**，不要用"定义了但可能抛错"的接口。
+- **服务名就是 API 版本**。`ctx.tools`、`ctx.fs`、`ctx.agents` 的方法与数据形状是跨包契约，新增方法比改语义更安全。
+- **同一隔离作用域内同名服务只能有一个提供者**；`ReflectService.provide()` 在重名时抛错。`dsh-sandbox-policy` 与 `dsh-fs-sandbox` 是协作关系，但 `dsh-fs-local` 与 `dsh-fs-sandbox` 都会提供 `ctx.fs`，不能在同一作用域同时挂。
+- **替换实现要用隔离/分层，不是覆盖 `provide`**。对一个子树用 `ctx.isolate('fs')`，或在 profile 里替换提供该服务的行。
+- **抽象 seam 不应被当作实现加载**。例如 `dsh-jobs` 的 `JobRegistry` 直接构造会抛错，必须加载 `dsh-jobs-local`；只声明抽象服务可以让缺失配置在装载时暴露，而不是把错误拖到首次调用。
 
 ## 五、Event：五种调度模式，五种契约
 
-事件不是"通知"，而是**扩展点的形状**。Cordis 给了五种分发语义，选错就是架构错：
+事件不是“通知”，而是**扩展点的形状**。Cordis 4.3.0 的调度语义：
 
-| 模式 | 调用 | 语义 | 典型用途 |
-|------|------|------|----------|
-| `emit` | `ctx.emit(name, ...args)` | 同步广播，忽略返回值；**监听器抛错被逐个包裹并记日志**，不影响其他监听器 | 观测、日志、审计 |
-| `parallel` | `await ctx.parallel(name, ...args)` | 并发等待全部监听器 | 并行副作用（清理、上报） |
-| `bail` | `ctx.bail(name, ...args)` | 顺序执行，首个非 `null/false/undefined` 短路 | 同步否决（策略门） |
-| `serial` | `await ctx.serial(name, ...args)` | 顺序 `await`，同样短路 | 异步否决、串行审批 |
-| `waterfall` | `await ctx.waterfall(name, ...args, next)` | 洋葱模型，监听器包裹下游 | 可改写/可拦截的管道 |
+| 模式 | 调用 | 语义 | 适合 |
+|------|------|------|------|
+| `emit` | `ctx.emit(name, ...args)` | 同步调用所有监听器，不等待返回的 Promise；监听器的同步抛错在全部运行后合成一个 `AggregateError` 抛出；异步拒绝写入 logger | 观测、状态通知 |
+| `parallel` | `await ctx.parallel(name, ...args)` | 并发等待全部监听器；任一失败会聚合抛出 | 并行副作用 |
+| `bail` | `ctx.bail(name, ...args)` | 同步顺序运行，遇首个非 `null/false/undefined` 返回值短路 | 同步短路查询 |
+| `serial` | `await ctx.serial(name, ...args)` | 顺序 await，遇首个 bail 值短路 | 串行异步否决/审批查询 |
+| `waterfall` | `await ctx.waterfall(name, ...args, next)` | 洋葱模型，监听器决定调用一次 `next()` 还是改写/阻断 | 可改写/可拦截管道 |
 
 边界条件：
 
-- **`waterfall` 不调用 `next()` 就是"否决"，不是 bug**。这是官方定义的语义（`internal/update` 就用它 veto 配置更新）。代价是：忘了写 `await next()` 会静默掐断整条链。
-- **`emit` 的容错是"每个监听器独立包裹"**，所以审计插件抛错不会拖垮工具执行——但反过来，**你的错误也可能被静默吞掉**，只能靠日志。
-- **监听器也属于注册**：`ctx.on()` 的注销是 Fiber 的 effect；`ctx.once()` 一次性；`prepend`/`global` 控制顺序与作用域穿透。
-- **内置事件分两类**：`tools/*`、`agent/*`、`session/event`、`session/flush` 是 Cordis 事件；`turn/*`、`step/*`、`tool/call`、`assistant/message` 是**持久化会话事件**，只能通过 `session/event` 观察。二者混淆是本系列早期最大的坑（007/008/009 已修订）。
+- **`waterfall` 不调用 `next()` 是合法否决，不是 bug**；调用两次 `next()` 会抛 `next() called multiple times`。不拥有决策的观察者要 `return next()`；改写决定时展开原对象，保留 `startsRequestSeries` 等字段。
+- **`emit` 不是“所有错误都静默吞掉”**。当前 Cordis 会先让所有监听器运行，再同步抛出 `AggregateError`；`tools/result` 这类 DSH 管线为了不反向中断工具调用，在 `dsh-tools/src/pipeline.ts` 里逐个捕获并用 logger 记录，这属于调用方的隔离策略，不是 `emit` 的全局保证。
+- **监听器也属于注册**：`ctx.on()` / `ctx.once()` 自动成为当前 Fiber effect；`{ prepend: true }`、`{ global: true }` 分别影响顺序和作用域过滤。是否接收某个事件看监听器注册的上下文和事件声明的 scope filter。
+- **区分实时 Cordis 事件与持久 Session 事件**。`tools/*`、`agent/pre-step`、`agent/request-finish`、`agent/turn-stopping`、`agent/inbox/*` 是实时扩展点；`turn/start`、`step/start`、`user/message`、`assistant/message`、`tool/call`、`tool/result`、`turn/end` 等是 Session 日志事件，持久消费走 `session/event` 或投影，不能去订阅同名 Cordis 事件。
+- **0.4.0 的请求扩展点已换代**：`agent/request` 被保留为兼容旧监听器的 deprecated hook，负责的是分发前的调用控制参数；不应再新增用它改 provider/model/reasoning 的逻辑。模型选择用 `agent.model`，完成后的重试用 `agent/request-finish`。
 
 ## 六、Session：唯一事实来源
 
-`dsh-session` 的设计一句话：**会话是仅追加（append-only）的类型化事件日志，其他一切都是投影**。
+当前 Session 栈分工明确：
+
+| 包 | 职责 |
+|---|---|
+| `@deepseek-ai/dsh-session` | 事件类型、`Session` 接口、日志格式/校验、fork 语义等类型与纯逻辑 |
+| `@deepseek-ai/dsh-session-store` | 提供 `ctx.sessions` 的插件，管理实时 Session 生命周期 |
+| `@deepseek-ai/dsh-session-data-persisted` | 提供 `ctx.sessionData`，在有后端时创建/打开/ fork 内存 Session 数据 |
+| `dsh-session-persistence-jsonl` / `-sqlite` | 可插拔持久化后端 |
+
+`dsh-session` 本身不导出可用插件；`dsh-base` 中提供 Session 服务的行是 `dsh-session-store`。这是旧体常见的版本漂移点。
+
+设计一句话：**会话是仅追加（append-only）的类型化事件日志；模型消息历史、大纲、统计、标题、UI 展示都是从日志派生的投影。**
 
 ```
 SessionEvent 日志（唯一真相）
-   ├─ surface 投影  → 派生给模型的消息（system/developer/user/assistant/tool）
-   ├─ turnOutline   → UI 的轮次大纲
-   ├─ stats/title   → 统计与标题
-   ├─ 持久化（JSONL）→ 崩溃恢复
-   └─ 遥测（OTel）  → 反馈授权后才上报
+   ├─ surface 投影       → 送给模型的 system/developer/user/assistant/tool 消息
+   ├─ turnOutline        → 轮次大纲
+   ├─ sessionStats/title → 统计与标题
+   ├─ 持久化后端          → 崩溃恢复/重开
+   └─ 遥测（授权后）      → 仅按许可上传
 ```
 
-由此推出几条铁律，插件作者必须遵守：
+插件作者应遵守：
 
-1. **模型可见 = 已落库**。任何进入模型请求的内容都必须能从日志重建；你"临时拼一段提示词直接塞给模型"的做法，在 replay、fork、压缩之后就会失真。
-2. **surface 事件必须带 `surfaceOp`**（`append` 或 `replace{startSeq,endSeq}`）。改写历史不是 `splice`，是**带序号的替换语义**。
-3. **顺序即身份**：`SessionSeq` 是包含边界的序号；`replace`/`fork` 都按它定位。
-4. **不许"补记录"**：如果进程在结算前硬崩，就不存在半条 assistant stream——这是设计，不是缺陷。
+1. **模型可见 = 已落库**。任何进入模型请求的内容都必须能从 committed Session 事件重建；临时拼接一段提示词直接发给模型，会破坏 replay、fork 与压缩后的一致性。优先使用 `agent.inject()`、`agent.followup()`、`agent.steer()` 或系统提示词/projection 的公开写入路径。
+2. **Session 事件只在合法位置追加**。不要用 `session.append('任意类型', ...)` 造新事件：未知事件只有在携带 `ignorable: true` 时才能被旧读取方保留，实时 `append()` 不能自行设置该标记，写错会让会话无法重开。运行时私有数据优先用投影/存储域；`appendPluginRecord()` 仅供实验包写入 `plugin:` 记录，不是第三方通用接口。
+3. **派生状态优先用 `ctx.sessionProjections`**。纯同步 `apply(state, event)`、返回未变化时的同一对象，并通过 `stateOf()` 读取；不要把“监听 `session/event` 后全量扫描并改全局变量”当默认模式。
+4. **`surfaceOp` 是替换语义的基础**。无 `surfaceOp` 的日志事实不会自动变成模型消息；压缩/摘要替换保留原事件，但通过 surface 替换遮蔽旧节点。按 `SessionSeq` 定位，不能把序号当成数组下标随手动 splice 改。
 
-## 七、ToolDefinition：模型面与程序面的分离
+## 七、ToolDefinition：模型面、程序面、渲染面、策略面
 
-一个工具同时面对两类消费者，这是 DSH 工具契约的核心洞察：
+一个工具同时面对多类消费者：
 
 | 面 | 谁看 | 看什么 |
 |----|------|--------|
-| 模型面 | 模型 | `name`、`description`、`parameters` schema（注册表自动送进提示词组装） |
-| 程序面 | 调用方（PTC 程序、subagent、工作流） | `output.schema` 声明的**唯一规范 JSON 值** |
-| 渲染面 | UI / 宿主展示 | `render()` 内容块；Web 侧另由客户端渲染器（`tool.call.toolview`）决定卡片 |
-| 策略面 | 插件 | `tools/pre-execute` → guards → `tools/execute` → `tools/post-execute` → `finalizeContent` → `tools/result` |
+| 模型面 | 模型 | `name`、`description`、`parameters` schema、可选 `guidance` 条件段 |
+| 程序面 | `ctx.tools.execute` / PTC / 组合工具 | 通过 `output.schema` 校验的规范 JSON 值 |
+| 渲染面 | Session/UI/Host 呈现器 | `output.render()` 产生的 ContentBlock、`output.presentationMeta` 产生并持久化的 `meta` |
+| 策略面 | 策略与审计插件 | `tools/pre-execute` → 审批 → guard → `tools/execute` → `post-execute` → `finalizeContent` → `tools/result` |
 
-关键判断：**"给模型看的文本"和"给程序读的值"必须分开**。所以 `execute` 返回规范值、`render` 负责转成内容块；所以替换/脱敏内容**不会**改变程序侧拿到的值（想真禁止，只能阻止执行或替换值本身）。这条在 005 篇展开，这里只记住一句：**任何"从自然语言里抠 id"的设计都是错的**。
+关键判断：
 
-## 八、失败哲学：三档音量
+- `execute` 返回规范值，`render` 转成模型内容；`output.schema` 不符会被判为 `INVALID_TOOL_OUTPUT`，不会把坏值当成成功。
+- `tools/post-execute` 可以在“替换 content”或“替换 value”之间二选一；同时给出会被拒绝。替换 value 只允许发生在成功结果上，且会重新按 `output.schema` 校验并重新 render。**只替换 content 不会改变程序侧 `value`；要阻止程序读到秘密，必须阻止执行或替换 value。**
+- `tools/result` 的 `result` 是本次执行的最终模型可见结果；Session 持久层的 `tool/result` 记录渲染内容、错误信息与 metadata，不保留规范值。不要把“审计结果值”与“审计持久日志”混为一谈。
+- `timeoutMs` 仍是声明，强制执行要靠 `dsh-tool-call-timeout-policy` 的 `tools/execute` 包装层；且它是协作式取消，不会硬杀不响应信号的工具。
+- 工具执行已支持执行主机：`ToolDefinition.host` 缺省为只在本机运行；`host: 'bound'` 才能跟随 `exec.host` 在远端主机执行。在当前版本写“忽略 `host` 的工具一定在所有主机可用”是不成立的。
+
+## 八、失败哲学：分档音量
 
 | 场景 | 音量 | 机制 |
 |------|------|------|
-| 配置非法、required entry 加载失败 | **最大声**：整个应用拆掉、非零退出 | `ValidationError`（`invalid config:` + 逐条 issue）、`installFailLoud` |
-| 单个插件激活失败（非 required） | 中：带标签警告，其余继续 | 启动保留所有能激活的插件 |
-| 事件监听器抛错 | 最小：记日志，继续分发 | `emit` 逐监听器包裹；`tools/result` 观察者失败只 warn |
-| 工具业务上"不理想但成功" | 零噪音：写进规范值 | `{ ok:false }` 而非 `throw` |
-| 取消 | 协作式 | `exec.signal` + `ABORTED*` 结果码 |
+| 配置非法、required 条目启动失败 | 最大声：拒绝启动，非零退出 | Cordis `ValidationError`；app-boot required-startup audit |
+| 非 required 插件启动失败 | 中：警告/诊断，其余继续 | optional 插件失败不会把已启动的兄弟拆掉 |
+| 事件监听器抛错 | 视调度：`emit` 聚合抛错；DSH 的 `tools/result` 由管线逐个隔离并记日志 | 不要依赖“所有 emit 都静默” |
+| 工具业务上可解释的不成功 | 零噪音：返回 `{ ok: false }` 等规范值 | 模型可以继续推理，而不是把工具标坏 |
+| 工具基础设施错误 | 结果错误：`isError: true`、`error.info` 可路由 | 通过错误信息让模型修正或重试 |
+| 取消 | 协作式：观察 `exec.signal` | `ABORTED` / `ABORTED_BEFORE_DISPATCH`；不硬杀同进程代码 |
 
-判断口径只有一句：**"这是程序错误，还是业务结果？"** 前者抛、后者进值。搞反的后果很具体：抛异常会让整轮失败（并给模型一条 `isError`），而业务结果进值让模型能继续推理。
+判断口径：**这是程序/运行时故障，还是业务结果？** 前者抛出（或在契约中明确返回错误结果），后者放进规范值。不要为了“看起来稳定”把基础设施故障伪装成成功，也不要把普通业务分支都写成异常。
 
-## 九、越界的四种典型症状
+## 九、越界的典型症状
 
-1. **模块顶层存状态** → HMR 后出现"幽灵实例"（旧模块的状态还活着，新模块看不到）。状态必须挂在 Fiber 上（闭包在 `apply` 内）或服务里。
-2. **`apply` 里做重活**（网络、大文件、`await` 长任务）→ 启动变慢、失败面变大，且 `apply` 抛错就是 `FAILED`。重活放 `ctx.effect()` 或工具 `execute`。
-3. **自己 `new` 资源但不 `ctx.effect()`** → 卸载残留（定时器、watcher、子进程）。
-4. **绕过 `ctx.fs` 直接 `node:fs` 写文件** → 沙箱策略被绕过；`dsh-base` 明确要求"保持沙箱化文件系统提供方是唯一写入路径"。
+1. **模块顶层存会话/Agent 状态**：HMR、Agent 替换或热重载后出现“幽灵实例”。状态应挂在 Fiber/Agent 作用域内，或从 Session 投影派生。
+2. **`apply()` 里做长网络请求或长 `await`**：启动时间不可控，配置更新被阻塞，失败会拖住 Fiber。把重活放入工具 `execute`、`ctx.fiber.task()` 或带清理的受管后台任务。
+3. **自己 `new` 资源但不 `ctx.effect()`**：卸载后仍有定时器、watcher、端口或子进程。
+4. **用裸 `node:fs` 写模型可控路径**：绕过 `ctx.fs`/沙箱 seam，远程执行主机和策略都失效。扫描、读写等模型驱动路径应使用 `ctx.fs`；只有固定宿主基础设施日志才考虑直接写宿主文件。
+5. **在插件里追加自定义 Session 事件类型**：当前日志无法自行把实时新类型标为 ignorable，后续版本重开时可能拒绝；改用已有事件、投影或批准过的持久域。
+6. **把 `agent/request` 当模型选择接口**：0.4.0 下它是 deprecated，覆盖 provider/model/reasoning 会在提交前被拒绝；用 `agent.model.select()` 在步骤准备前选择，重试用 `agent/request-finish`。
 
 ## 小结
 
-- 内核只有四个服务，**一切能力皆插件**（含 Agent 循环）——所以依赖必须 `inject`，且不假设服务存在；
-- `Context` 是作用域代理：`extend`/`isolate`/`intercept` 三个动词，隔离按服务名；
-- `Fiber` 是生命周期 + effect 树：可逆注册靠所有权，失败需 epoch 变化才重试；
-- `Service` 是命名能力：同名唯一、按作用域隔离、可 intercept 配置；
-- `Event` 五种模式各有契约，`waterfall` 不 `next()` = 否决；
-- `Session` 是仅追加日志，模型可见即已记录；
-- `ToolDefinition` 强制分离模型面/程序面/渲染面；
-- 失败分三档音量，判断口径是"程序错误 vs 业务结果"；
-- 下一篇把这些抽象装进时间轴：一次用户输入到底走了哪些步。
+- 内核是 Cordis 服务与作用域，一切能力都是插件；依赖必须 `inject`，可选服务用 `ctx.get`；
+- `Context` 是作用域代理：`extend` / `isolate` / `intercept`，隔离按服务名，程序化 isolate 的 label 是 symbol；
+- `Fiber` 是生命周期与 effect 树；注册靠所有权清理，失败不会自动重试；
+- `Service` 是命名能力：同域唯一、按作用域隔离、可拦截元数据；抽象 seam 和具体实现要分清；
+- `Event` 五种模式各有契约；`emit` 的错误行为和 `tools/result` 的单独隔离不是一回事；
+- `Session` 是仅追加日志，当前插件提供方是 `dsh-session-store`；派生状态优先用投影，不造未知实时事件；
+- `ToolDefinition` 强制分离模型、程序、渲染与策略面；`post-execute` 不能同时替换 content 和 value；
+- 失败分档，业务结果进值、基础设施故障显式暴露；
+- 下一篇把这些抽象放进时间轴：一次用户输入到底走了哪些步。
 
 ---
 

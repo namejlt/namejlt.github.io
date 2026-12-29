@@ -1,6 +1,7 @@
 ---
 title: "AI Agent-deepseek-harness插件开发008 事件系统、服务与三层能力拆分"
 date: 2026-10-19T12:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/Agent"]
@@ -10,6 +11,8 @@ tags: ["AI", "Agent", "DeepSeek Harness", "插件开发", "dsh", "事件系统",
 ## 概述
 
 前两篇的实战插件是「自给自足」形态：自己存储、自己检索。但插件生态真正的威力在**协作**：你的插件可以监听别人的事件、消费别人的服务、也可以把自己的能力提供给别人。本篇讲透三件事：事件系统四种调度模式、服务的提供与消费、以及官方推荐的「三层能力拆分」架构。学完后你的插件可以从「孤岛」变成「生态位」。
+
+> **基线（以本机 0.4.0-rc.2 安装文档核对，日期 2026-12-29）**：`@deepseek-ai/dsh 0.4.0-rc.2`、`@deepseek-ai/cordis 4.3.0`。事件分发语义来自 `docs/cordis-api/events.zh.md` 与 `cordis/src/events.ts`；`EventOptions` 的破坏性变更见 `docs/upgrade-guide/v0.4.0-alpha.1/cordis-event-options/guide.zh.md`；服务基类与拦截元数据见 `cordis/src/service.ts`、`docs/cordis-api/service.zh.md`；工具事件见 `dsh-tools/src/events.ts`；Agent 事件见 `dsh-agent/src/runtime-types.ts`；会话事件见 `dsh-session/README.zh.md` 与 `dsh-session/src/index.ts`；服务提供方见各包 `src` 的 `super(ctx, '<name>')` 与 `dsh-base/cordis.patch.yml`。示例与组合片段**本次未实际启动运行**。
 
 ## 一、事件系统：四种调度模式
 
@@ -22,20 +25,24 @@ ctx.on('event-name', handler)   // 监听（随插件卸载自动移除）
 ctx.emit('event-name', payload) // 广播
 ```
 
-三个容易漏掉的监听器能力：
+监听器选项与几个容易漏掉的细节（0.4.0 起第三参**只接受 `EventOptions` 对象**）：
 
 ```ts
 const dispose = ctx.on('event-name', handler)          // 返回注销函数：() => boolean
-ctx.on('event-name', handler, true)                    // 布尔值 = prepend 简写
-ctx.on('event-name', handler, { prepend: true })       // 插到监听器队首
-ctx.on('event-name', handler, { global: true })        // 穿透上下文过滤，也能收到子上下文的
+ctx.on('event-name', handler, { prepend: true })       // 插到监听器队首（EventOptions.prepend）
+ctx.on('event-name', handler, { global: true })        // 穿透上下文过滤，也能收到子上下文的（EventOptions.global）
 ctx.once('event-name', handler)                        // 首次调用后自动注销
-ctx.inject(['tools', 'llm'], (ctx) => {                // 依赖就绪后再执行这段
+ctx.inject(['tools', 'llm'], (ctx) => {                // 依赖就绪后再执行这段；返回 Fiber（可 await）
   // 这里 ctx.tools / ctx.llm 一定就绪
 })
+
+// ❌ 0.2.x 旧稿写法：在 0.4.0 里不再等于 prepend
+ctx.on('event-name', handler, true)
 ```
 
-`ctx.inject(deps, cb)` 是"插件内的局部依赖段"：同一个 `apply` 里可以为不同能力声明不同依赖，让"工具相关部分"和"事件相关部分"分别等待各自的服务，而不是整包一起 PENDING。
+**[迁移] 第三参布尔简写已移除**：升级指南 `cordis-event-options` 写明，vendored Cordis 现包含 cordiverse/cordis#460，运行时不再把布尔值转换为 `{ prepend: options }`，这类监听器按普通顺序注册，TypeScript 类型也直接拒绝布尔值。旧代码里的 `true` 改 `{ prepend: true }`，`false` 直接删掉第三参。
+
+`ctx.inject(deps, cb)` 是 `ctx.plugin({ inject, apply: callback, name: callback.name })` 的简写，返回 `Fiber & PromiseLike<Fiber>`：同一个 `apply` 里可以为不同能力声明不同依赖，让"工具相关部分"和"事件相关部分"分别等待各自的服务，而不是整包一起 PENDING；服务变化时该回调会被卸载重跑，父 fiber 卸载时子 fiber 一起清理。
 
 ### 1.2 五种模式
 
@@ -43,13 +50,13 @@ ctx.inject(['tools', 'llm'], (ctx) => {                // 依赖就绪后再执�
 
 | 模式 | 调用 | 执行方式 | 返回值语义 |
 |------|------|----------|------------|
-| emit | `ctx.emit(name, payload)` | 所有监听器**同步**执行 | 忽略返回值；**单个监听器抛错被包裹记日志，不影响其他监听器** |
+| emit | `ctx.emit(name, payload)` | 所有监听器**同步**执行，不等 async | 忽略返回值；某个监听器同步抛错时其余监听器**仍会执行**，同步错误在最后合并成一个 `AggregateError` 抛给 `emit` 调用方；监听器返回的 rejected promise 记到该监听器自己的 logger |
 | parallel | `await ctx.parallel(name, payload)` | 所有监听器**并发**执行并等待全部 | 无短路，收集不到"否决" |
 | bail | `ctx.bail(name, input)` | 按序执行 | 第一个非 `null/false/undefined` 的返回值成为最终结果（短路） |
 | serial | `await ctx.serial(name, input)` | 按注册序**依次 await** | 同上（异步版 bail） |
 | waterfall | `await ctx.waterfall(name, input, initial)` | 流水线 | 每个监听器包装下游返回值，**必须调 `next()`** |
 
-`emit` 与 `parallel` 的区别只有一条但很关键：**`emit` 不等异步、不收集结果、逐监听器容错**（审计/日志用它）；**`parallel` 等全部 settle**（清理、并行上报用它）。用 `emit` 去等异步副作用，是"日志打出但事情没做完"的经典原因。
+`emit` 与 `parallel` 的区别只有一条但很关键：**`emit` 同步分发、不等异步、不收集结果**（审计/日志用它）；**`parallel` 并发运行并等全部监听器 settle**（清理、并行上报用它）。两条 0.4.0 的边界：其一，`emit` 的“继续执行”不等于“吞掉错误”——同步错误最后会以 `AggregateError` 抛回调用方，所以别在不需要异常传播的观察事件上裸调 `emit` 而不想清楚；内置 `tools/result` 这类观察事件的发布方会自行隔离。其二，用 `emit` 去等异步副作用，是"日志打出但事情没做完"的经典原因。
 
 ```ts
 // bail：拦截式决策
@@ -96,25 +103,33 @@ declare module '@deepseek-ai/cordis' {
 
 | 事件 | 模式 | 用途 | 能否改数据 |
 |------|------|------|------------|
-| `tools/pre-execute` | waterfall | 工具调用前的允许/拒绝/询问门禁（可重排） | 能否决；**不能改 `exec.arguments`** |
-| `tools/execute` | 包装层 | 环绕分发（超时/重试/指标）；唯一可替换必填 signal 的视图 | 能 |
-| `tools/post-execute` | — | 检查/替换内容或值、阻止、附加有序上下文 | 能 |
-| `tools/result` | emit | 观测**冻结**的最终结果 | 只读 |
-| `agent/pre-step` | — | 本步开始前改写输入/注入上下文 | 能（本步生效） |
-| `agent/request` | — | 补/改 provider、model、推理强度 | 能 |
-| `agent/request-error` | — | 返回 `{ kind: 'retry' }` 且不调 `next()` 可重试 | 能 |
-| `session/event` | （session 包发布） | 观察持久化会话事件 | 只读 |
-| `session/flush` | — | 持久化排空时机 | 观察 |
+| `tools/pre-execute` | waterfall | 允许/拒绝/取消/询问门禁（可重排）；返回 `PreToolDecision` | 能否决或要求审批；**不能改 `exec.arguments`**（参数已快照冻结） |
+| `tools/execute` | waterfall | 环绕分发（超时/重试/指标）；`exec.signal` 是唯一可替换的字段 | 只能替换 signal（且必须恢复；执行器会在主体前重新融合调用方信号），不能改调用身份/参数；返回 `ToolExecutionResult` |
+| `tools/post-execute` | waterfall | 接受、替换内容**或**规范值、用反馈阻止、附加有序上下文；返回 `PostToolDecision` | 能（`{kind:'accept', content?}`、`{kind:'accept', value}` 或 `{kind:'block', feedback}`） |
+| `tools/result` | emit | 观测**冻结**的最终结果；回调 `(exec, result)`，`result.value` 只在执行期存在 | 只读 |
+| `tools/change` | emit | 工具注册/取消、注册表 include、作用域限制变化、根选择或卸载时通知 | 只读观测；由 `ctx.tools` 发出的通知若监听器同步抛错，会聚合为 `AggregateError` 并让这次贡献回滚 |
+| `agent/pre-step` | waterfall | 载荷 `{agent, messages, turn, step, signal, modelSelection}`；返回 `PreStepDecision`：`{kind:'reject'}` 或 `{kind:'enter', messages, startsRequestSeries?}` | 能改进入本步的消息或拒绝本步；`await next()` 取默认决策后必须把决策返回 |
+| `agent/request` | waterfall（**已弃用**） | 旧代码用来看/改冻结调用配置 | 仅保留给既有监听器，不要新增监听；模型与推理强度改用 `agent.model.select(...)`（步骤准备前），输出上限用 `AgentOptions.maxTokens`；其它 per-request 覆盖没有替代 API |
+| `agent/request-finish` | waterfall | 一次模型请求尝试结束后决定后续：监听器不调 `next()` 返回 `{kind:'retry', beforeResend?}` → 丢弃该次尝试、重发本步请求；调 `next()` 委托默认 | 能（返回 `RequestFinishAction`，注意它会因任何 finish reason 触发） |
+| `agent/assistant-stream` | emit | 进程内流式片段观测 | 只读；不是持久化日志（持久的是 `assistant/message` 或 `assistant/attempt`） |
+| `agent/inbox/inserted` / `claimed` / `discarded` | emit | 收件箱消息进入/被领取/被丢弃 | 只读，载荷 `{agent, message, ...}`（`claimed` 还带 `turn`） |
+| `session/event` | Session 作用域事件（由 `dsh-session-store` 的 `session` 行发布） | 观察持久化会话事件；回调 `(session, event)` | 只读；`event.data` 是事件载荷（`user/message` 的 `event.data` 是 `UserMessage`） |
+| `session/flush` | 同上 | `(session) => Promise<void> | void`，持久化排空时机 | 观察（可异步） |
+| `session/created` / `session/disposed` | 同上 | 会话创建/销毁 | 观察 |
 
-**两个关键陷阱**：
+**三个关键陷阱**：
 
-1. **`turn/*`、`step/*`、`tool/call`、`tool/result`、`compaction/*` 是持久化的会话事件类型，不是同名 Cordis 事件**。要观察它们，监听 `session/event` 并检查 `event.type`（第 007 篇的被动捕获正是这么做的）。
-2. **`session/event` 的回调签名是 `(session, event)`**，第一个参数是 `Session`。
+1. **`turn/*`、`step/*`、`tool/call`、`tool/result`、`compaction/*` 是持久化的会话事件类型，不是同名 Cordis 事件**。要观察它们，监听 `session/event` 并检查 `event.type`（第 007 篇的被动捕获正是这么做的）。surface 事件（`system/message`、`developer/message`、`user/message`、`assistant/message`、`tool/result`）在 0.4.0 还带 `surfaceOp`，可用 `isAppendSurfaceEvent(event)` 筛出追加式事件。
+2. **`session/event` 的回调签名是 `(session, event)`**，第一个参数是 `Session`（声明见 `dsh-session/src/index.ts`）。
+3. **模型重试不再有 `agent/request-error` 这个 Cordis 事件**：0.4.0 的 `dsh-agent/src/runtime-types.ts` 里没有它的声明，旧稿的“返回 `{kind:'retry'}` 可重试”已迁移到 `agent/request-finish`（同样返回 `{ kind: 'retry', beforeResend? }`）；`agent/request` 虽然还在，但已标注 `@deprecated`，不要在新插件里依赖它选模型。
 
 ```ts
 // ✅ 正确：观察会话内持久化事件（注意两个参数）
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session'
+
 ctx.on('session/event', (session, event) => {
-  if (event.type === 'tool/result') { /* ... */ }
+  if (event.type === 'tool/result') { /* ... */ }       // 非 surface 事件直接按 type 过滤
+  if (isAppendSurfaceEvent(event) && event.type === 'user/message') { /* 追加式用户消息 */ }
 })
 
 // ❌ 错误一：tool/result 不是 Cordis 事件
@@ -166,6 +181,8 @@ export default class MetricsService extends Service {
   record(event: string, value: number) { /* ... */ }
 }
 ```
+
+`Service` 构造函数里 `super(ctx, name)` 会立刻 `ctx.reflect.provide(name, this, this[Service.check])` 把实例挂到当前 fiber 上，并随 fiber 卸载自动移除（`cordis/src/service.ts:48-73`）。同一作用域重复提供同名服务会抛 `service "<name>" has been registered at <<fiber 名>>`。不想继承 `Service` 时也可以直接 `ctx.provide('metrics', value)` 或 `ctx.set('metrics', value)`（`set` 只能覆盖已提供的服务，见 `cordis-api/context.zh.md`）；若服务还提供调用拦截元数据，合并规则见 `Service.mergeIntercept`（默认浅合并 `Object.assign`）与 `Service.resolveIntercept`——这与 `Config` schema 无关，详见第 003 篇 §1.1。
 
 配套类型声明让 `ctx.metrics` 有正确类型：
 
@@ -222,14 +239,16 @@ export function apply(ctx: Context) {
 - Consumer 依赖 Definition（不依赖 Provider）；
 - 用户在 `cordis.yml` 里选择 Provider，Definition 与工具不变。
 
+0.4.0 安装树里的对应关系（`super(ctx, 'shell')` 在 `dsh-shell/src/index.ts:68`）：契约是 `@deepseek-ai/dsh-shell` 的 `ShellExecutor`；提供方有 `@deepseek-ai/dsh-bash-local`（`LocalBashExecutor extends ShellExecutor`）、`@deepseek-ai/dsh-pwsh-local`（`PwshLocalExecutor`）以及 `dsh-bash-sandbox`；消费模型的工具是 `@deepseek-ai/dsh-tool-bash` / `dsh-tool-pwsh`。三层拆分的角色是**包的分工**，不是 Cordis 强制要求的抽象——很多消费方直接 `inject: ['shell']`。
+
 ### 3.3 完整实战：网页抓取 seam
 
-我们来拆一个「网页抓取」能力。对标社区 `liustack/modsearch`（联网搜索桥）与 `browser-automation` 的接缝设计。
+我们来拆一个「网页抓取」能力。**下面是教学示意（自写的 `example-fetch` 三包，不是 DSH 内置包）**，只用来演示 Definition / Provider / Consumer 的分工；实际项目里 DSH 已随附 `dsh-web-fetch-http`、`dsh-tool-web` 等实现，不要用这篇示例去覆盖它们。示例里的工具名刻意改成 `fetch_page_basic`，因为 `web_fetch` 是内置工具名（`dsh-tool-web`），同名注册会触发 `INVALID_TOOL_COMPOSITION`。
 
-**第一步：Service Definition（`dsh-fetch`）**
+**第一步：Service Definition（示意包名 `example-fetch`）**
 
 ```ts
-// packages/fetch/dsh-fetch/src/index.ts
+// packages/example-fetch/src/index.ts（示意）
 import { Service, type Context } from '@deepseek-ai/cordis'
 
 declare module '@deepseek-ai/cordis' {
@@ -262,12 +281,12 @@ export interface FetchResult {
 }
 ```
 
-**第二步：Service Provider（`dsh-fetch-local`，node 原生实现）**
+**第二步：Service Provider（`example-fetch-local`，node 原生实现）**
 
 ```ts
-// packages/fetch/dsh-fetch-local/src/index.ts
+// packages/example-fetch-local/src/index.ts（示意）
 import type { Context } from '@deepseek-ai/cordis'
-import { FetchService, type FetchRequest, type FetchResult } from 'dsh-fetch'
+import { FetchService, type FetchRequest, type FetchResult } from 'example-fetch'
 
 class FetchLocal extends FetchService {
   async fetch(request: FetchRequest): Promise<FetchResult> {
@@ -282,7 +301,7 @@ class FetchLocal extends FetchService {
   }
 }
 
-export const name = 'dsh-fetch-local'
+export const name = 'example-fetch-local'
 
 export function apply(ctx: Context) {
   ctx.plugin(FetchLocal)
@@ -298,20 +317,20 @@ function htmlToText(html: string): string {
 }
 ```
 
-**第三步：Consumer（`dsh-tool-fetch`，暴露为模型工具）**
+**第三步：Consumer（`example-tool-fetch`，暴露为模型工具）**
 
 ```ts
-// packages/fetch/dsh-tool-fetch/src/index.ts
+// packages/example-tool-fetch/src/index.ts（示意）
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-export const name = 'dsh-tool-fetch'
+export const name = 'example-tool-fetch'
 export const inject = ['tools', 'fetch']
 
 export function apply(ctx: Context) {
   ctx.tools.register(
     defineTool({
-      name: 'web_fetch',
+      name: 'fetch_page_basic',
       description: '抓取一个网页的正文文本。适用：阅读文章、文档、公告。不适用：需要交互的页面。',
       parameters: {
         url: { type: 'string', required: true, description: '目标网址' },
@@ -320,11 +339,12 @@ export function apply(ctx: Context) {
       output: {
         schema: {
           type: 'object',
+          additionalProperties: false,       // 0.4.0：显式对象节点必须声明
           properties: {
-            url: { type: 'string' },
-            status: { type: 'number' },
-            title: { type: 'string' },
-            text: { type: 'string' },
+            url: { type: 'string', required: true },
+            status: { type: 'number', required: true },
+            title: { type: 'string' },       // 可选：抓不到 <title> 时 fetch() 不返回该键
+            text: { type: 'string', required: true },
           },
         },
         render: (_args, value) => [
@@ -342,8 +362,8 @@ export function apply(ctx: Context) {
 **组合（cordis.yml）**
 
 ```yaml
-- name: 'dsh-fetch-local'   # 换成 dsh-fetch-remote 即可切换实现
-- name: 'dsh-tool-fetch'
+- name: 'example-fetch-local'   # 换成 example-fetch-remote 即可切换实现
+- name: 'example-tool-fetch'
 ```
 
 ### 3.4 设计要点
@@ -380,7 +400,7 @@ export function apply(ctx: Context) {
     - name: './src/plugin-b.ts'
 ```
 
-`plugin-a` 与 `plugin-b` 各自看到自己组内的 Bash 实例，互不影响。**典型用途**：给「快速检查」和「长时间构建」配不同的 shell 超时。
+`plugin-a` 与 `plugin-b` 各自看到自己组内的 Bash 实例，互不影响。**典型用途**：给「快速检查」和「长时间构建」配不同的 shell 超时。示例中的 `timeoutMs` 是 `dsh-bash-local` 的真实配置键（`src/index.ts:100-102`，默认 120000，`volatile()`）。
 
 `isolate` 是 **Loader entry 的正式选项**，取值语义只有两种（`isolate?: Dict<true | string>`）：
 
@@ -391,6 +411,8 @@ export function apply(ctx: Context) {
 | 不写 | 沿用父上下文的解析（默认看到同一个实例） |
 
 同一个 entry 还能写 `intercept:`（给下层插件的服务注入配置），这两项都是 Loader 在 patch context 阶段应用的——所以它们只对 **patch 行**有意义，在插件的 `apply` 里要用 `ctx.isolate()` / `ctx.intercept()` 手动做。
+
+补充三条 0.4.0 的实作细节：`@deepseek-ai/cordis-plugin-group` 仍是有效的 group 插件，`group: true` 时 `config` 是嵌套 entry 列表，嵌套条目的 id 用 `:` 分隔（如 `group-a:...`）；Loader 也内置了 `name: cordis:group` 的写法，效果等价。`intercept` 的值是给该服务合并的拦截元数据，服务侧决定怎么合并——`Service.mergeIntercept`（默认浅合并）与 `Service.resolveIntercept`（按可达作用域求值）。另外，Cordis 4.3 的**关联服务键名**改用 `:` 而非 `.`（如 `inject: ['remote', 'remote:goals']`，而属性访问仍是 `ctx.remote.goals`）；`isolate`/`intercept` 配置里写关联键时也要用 `:`，旧 `.` 键在 0.4.0 只是静默规范化兼容，后续破坏性版本会移除（`upgrade-guide/v0.4.0-alpha.1/cordis-associate-colon/guide.zh.md`）。
 
 ## 五、把实战插件接进事件/服务生态
 
@@ -410,7 +432,12 @@ export function apply(ctx: Context) {
 | 监听 `tool/result` 期待触发 | 永远不触发 | 那是会话事件类型，监听 `session/event` 查 `event.type` |
 | `session/event` 只写一个参数 | `event` 拿到的是 `Session` | 签名是 `(session, event)` |
 | 用 `emit` 等异步副作用 | 日志打了但事情没做完 | 要等就用 `await ctx.parallel(...)` |
+| 沿用 `ctx.on(name, fn, true)` 想 prepend | 0.4.0 不再把布尔当 prepend，监听顺序错误且类型报错 | 用 `{ prepend: true }`，`false` 直接删掉第三参 |
 | 服务名冲突（同一作用域两个提供者） | 后者注册失败：`service "x" has been registered at <fiber>` | 用 `isolate` 分开，或只保留一个提供者 |
+| 监听 `agent/request-error` 做重试 | 0.4.0 没有这个事件，永远不触发 | 改听 `agent/request-finish`，需要重试就返回 `{kind:'retry', beforeResend?}` 且不调 `next()` |
+| 在新代码里监听 `agent/request` 改模型/推理 | 该事件已 `@deprecated` | 用 `agent.model.select(...)`（步骤准备前）与 `AgentOptions.maxTokens` |
+| 以为 `tools/execute` 包装层能改参数或结果 | 它只能替换 `exec.signal` 并返回结果，身份与参数不可变 | 改内容/规范值去 `tools/post-execute`；参数校验在 `tools/pre-execute` 决定 allow/deny/ask/cancel |
+| 自定义工具又叫 `web_fetch` | 与内置 `dsh-tool-web` 的名字在该作用域冲突：`INVALID_TOOL_COMPOSITION` | 起独有名字（如本例 `fetch_page_basic`），或用 `ctx.tools.restrict()` 在子作用域内收窄可见集合 |
 | 缓存服务引用跨窗口期使用 | 调到已卸载服务 | 用时从 `ctx` 现取；依赖框架的自动重载 |
 | 预防性拆分 | 三个包啃不动，契约还老变 | 先单包，出现第二个实现再拆 |
 | 事件名不用命名空间 | 与内置事件撞车 | `my-plugin/action` 约定 |
@@ -424,11 +451,12 @@ export function apply(ctx: Context) {
 
 ## 小结
 
-- **五种**分发模式：emit / parallel / bail / serial / waterfall；waterfall 必须 `next()`，emit 不等异步也不短路；
-- 监听器还有 `prepend`、`global`、`ctx.once()` 与 `ctx.inject(deps, cb)`（插件内分能力等待依赖）；
+- **五种**分发模式：emit / parallel / bail / serial / waterfall；waterfall 必须 `next()`，emit 同步分发不等异步，其同步异常在所有监听器跑完后聚合成 `AggregateError` 抛出；
+- 监听器第三参只接受 `EventOptions`：`{ prepend: true }`（布尔简写已在 0.4.0 移除）、`{ global: true }`；还有 `ctx.once()` 与 `ctx.inject(deps, cb)`（局部依赖子插件，返回可 await 的 Fiber）；
 - 自定义事件用 `declare module Events` 加类型；注意会话事件（`session/event`，签名 `(session, event)`）与 Cordis 事件的区别；
-- 工具流水线四个钩子各有分工：`pre-execute`（可否决、不可改参数）→ `execute`（包装层）→ `post-execute`（可替换内容/值）→ `result`（只读）；
-- 服务 = ctx 上的命名能力：`Service` 基类提供，`inject` 必需消费，`ctx.get()` 可选消费；同名唯一，隔离靠 `isolate`（entry 级或 `ctx.isolate()`）；
+- 工具流水线：`pre-execute`（可 allow/deny/cancel/ask，不可改参数）→ 单调 `guard` → `execute`（环绕分发，只能替换 signal 并恢复）→ `post-execute`（可替换内容**或**规范值、可 block、可附加上下文）→ `result`（只读观测冻结结果）；另有 `tools/change` 通知；
+- Agent 事件：`agent/pre-step` 是 waterfall（payload 含 `agent/messages/turn/step/signal/modelSelection`，返回 `PreStepDecision`，可拒绝或替换进入步骤的消息）；`agent/request` 已弃用；请求失败后的重试/后续处理统一听 `agent/request-finish`（返回 `{kind:'retry', beforeResend?}`）；`agent/assistant-stream` 与 `agent/inbox/*` 是进程内 emit 通知；
+- 服务 = ctx 上的命名能力：`Service` 基类 `super(ctx,name)` 或 `ctx.provide()` 提供，`inject` 必需消费，`ctx.get(name, false)` 才看未 ACTIVE 的实现；同名唯一，隔离靠 `isolate`（true 独享 / 字符串标签共享），拦截元数据靠 `Service.mergeIntercept`/`resolveIntercept`；Cordis 4.3 关联服务键用 `:`；
 - 三层拆分（Definition/Provider/Consumer）用于可替换能力，**不预防性拆分**；
 - 下一篇讲安全：策略钩子、审计与后台任务。
 

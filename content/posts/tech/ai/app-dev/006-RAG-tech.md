@@ -1,6 +1,7 @@
 ---
 title: "AI 应用开发-006 RAG技术原理"
 date: 2025-05-28T09:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["技术/AI/应用开发"]
@@ -9,9 +10,11 @@ tags: ["AI", "应用开发", "大模型", "RAG", "检索增强生成"]
 
 ## 概述
 
-RAG（Retrieval-Augmented Generation，检索增强生成）是解决大模型"知识过时"和"幻觉"问题的核心技术。它通过在生成回答前先检索外部知识库，将相关上下文注入Prompt，使大模型的回答基于真实数据，而非仅依赖训练时的记忆。
+RAG（Retrieval-Augmented Generation，检索增强生成）在生成前检索外部资料并把证据放进上下文，能缓解知识过时与无依据生成，但**不能消除幻觉**：检索可能漏召回，模型可能误读、拼接错误或忽略证据。它也不是“实时”的同义词，只有数据源、同步和版本都是最新的，检索结果才新鲜。
 
 本章将系统讲解RAG的技术原理、架构演进、关键组件，以及从Naive RAG到Agentic RAG的技术发展脉络。
+
+**截至 2026-12 核对。** 本文代码是机制示例，`llm_client.call`、`vector_store`、`cross_encoder_model` 都是需要注入的接口；本次未连接模型或向量库。GraphRAG、Agentic RAG 的边界和选型已按官方资料收紧，不能把示意图或教学类名当作完整工业实现。
 
 ## 一、为什么需要RAG
 
@@ -19,21 +22,21 @@ RAG（Retrieval-Augmented Generation，检索增强生成）是解决大模型"�
 
 | 局限 | 表现 | RAG如何解决 |
 |------|------|------------|
-| 知识过时 | 训练数据截止后的事件无法回答 | 实时检索最新数据 |
-| 幻觉问题 | 编造不存在的事实 | 基于检索到的真实文档回答 |
-| 领域缺失 | 专业领域知识不足 | 接入领域知识库 |
+| 知识过时 | 训练数据截止后的事件无法回答 | 接入已更新、可检索的资料，并显示来源日期；无法保证“实时” |
+| 无依据生成 | 编造不存在的事实 | 提供证据、要求引用并核验支持关系；只能降低风险，不能保证零幻觉 |
+| 领域缺失 | 专业领域知识不足 | 接入有权限、版本可控的领域知识库；覆盖不足时明确拒答或转人工 |
 
 ### 1.2 RAG vs 微调 vs 预训练
 
 | 维度 | RAG | 微调 | 预训练 |
 |------|-----|------|--------|
-| 知识更新 | 实时 | 需重新训练 | 需重新训练 |
-| 成本 | 低 | 中 | 极高 |
-| 适用场景 | 知识密集型问答 | 风格/格式适配 | 基础能力提升 |
-| 可解释性 | 高（可溯源） | 低 | 低 |
-| 数据安全 | 可控（本地知识库） | 需上传数据 | 需上传数据 |
+| 知识更新 | 更新索引即可，取决于同步与缓存失效 | 需重新准备数据并训练/部署 | 需重新训练，成本最高 |
+| 成本 | 有检索基础设施、Embedding 与上下文 token 开销 | 标注、GPU 训练与回归评估 | 最高，通常不是应用团队首选 |
+| 适用场景 | 可外部化、常更新、需要引用的事实问答 | 稳定风格/格式、分类口径、工具使用习惯 | 提升基础模型能力，成本高 |
+| 可解释性 | 可给出候选证据，仍须验证是否真正支持答案 | 权重不提供直接证据链 | 不提供直接证据链 |
+| 数据边界 | 资料受访问控制，但 Embedding/生成可能发往云端 | 训练数据去向需单独审查 | 同左 |
 
-**结论**：在大多数企业场景中，RAG是性价比最高的方案。
+**结论**：事实型、需要更新且能取得可信资料时通常先评估 RAG。若问题是格式/风格稳定、延迟约束要求小模型，或资料无法检索但标注充分，再评估微调；二者也可组合。不要把“数据安全”直接归给 RAG，本地推理配云 Embedding 仍会外发文本。
 
 ## 二、RAG核心架构
 
@@ -110,41 +113,38 @@ def query_expand(query: str, llm_client, num_expansions: int = 3) -> list[str]:
 混合检索（Hybrid Search）结合向量检索和关键词检索的优势：
 
 ```python
-import numpy as np
-from typing import List, Tuple
+from collections import defaultdict
 
 
-def hybrid_search(
-    query: str,
-    query_embedding: list[float],
-    vector_store,
-    bm25_scores: list[tuple[str, float]],
-    alpha: float = 0.7,
-    top_k: int = 5
-) -> list[tuple[str, float]]:
-    vector_results = vector_store.search(query_embedding, top_k=top_k * 2)
-    vector_dict = {doc: score for doc, score in vector_results}
-    bm25_dict = {doc: score for doc, score in bm25_scores}
+def rrf_fuse(rankings: list[list[str]], k: int = 60, top_k: int = 5) -> list[tuple[str, float]]:
+    """按名次融合多路结果；k 越大，头部名次差异越平滑。"""
+    if k <= 0 or top_k <= 0:
+        raise ValueError("k 和 top_k 必须为正数")
+    scores: dict[str, float] = defaultdict(float)
+    for ranking in rankings:
+        seen: set[str] = set()
+        for rank, doc_id in enumerate(ranking, start=1):
+            if doc_id in seen:
+                continue  # 同一路重复候选只按首次名次计分
+            seen.add(doc_id)
+            scores[doc_id] += 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:top_k]
 
-    all_docs = set(vector_dict.keys()) | set(bm25_dict.keys())
 
-    max_vec = max(vector_dict.values()) if vector_dict else 1.0
-    max_bm25 = max(bm25_dict.values()) if bm25_dict else 1.0
-
-    combined = []
-    for doc in all_docs:
-        vec_score = vector_dict.get(doc, 0.0) / max_vec
-        bm25_score = bm25_dict.get(doc, 0.0) / max_bm25
-        final_score = alpha * vec_score + (1 - alpha) * bm25_score
-        combined.append((doc, final_score))
-
-    combined.sort(key=lambda x: x[1], reverse=True)
-    return combined[:top_k]
+def hybrid_search(query_embedding, vector_store, bm25_search, deep_k: int = 20, top_k: int = 5):
+    # 两路都先扩大候选，再用稳定文档 ID 融合；不要在查询字符串上做去重。
+    vector_ranking = [doc_id for doc_id, _score in vector_store.search(query_embedding, top_k=deep_k)]
+    bm25_ranking = [doc_id for doc_id, _score in bm25_search(deep_k)]
+    return rrf_fuse([vector_ranking, bm25_ranking], k=60, top_k=top_k)
 ```
+
+旧稿把余弦分数和 BM25 分别除以各自最大值再加权，有两个问题：向量分数可能为负，除以负数会翻转排序；缺失在某一路的候选被记 0，会与“该路确有 0 分”混淆。Reciprocal Rank Fusion（RRF）只使用名次，避免直接混合不同量纲，但仍是需要评测的启发式。若要做学习式融合，应在带相关性标注的验证集上训练/选参数。`bm25_search` 是应用提供的函数，不是把预先得到的分数列表伪装成检索器。
 
 #### 检索后优化（Post-Retrieval）
 
 重排序（Reranking）对初步检索结果进行精细化排序：
+
+Cross-Encoder 联合看 query 与文档，通常比独立向量的双塔更精细但更慢；输出 logits 不一定是 0–1 概率，不要直接当“相关度百分比”。只对前几十条重排以控制延迟；模型训练语言、最大长度和截断策略要与业务文本匹配。
 
 ```python
 def rerank_with_cross_encoder(
@@ -176,6 +176,8 @@ Modular RAG将RAG系统拆分为可插拔的模块，每个模块可独立优化
 ### 3.3 GraphRAG
 
 GraphRAG是微软提出的一种结合知识图谱的RAG架构，解决了传统RAG在全局性问题上的不足。
+
+**实现边界：** 微软 GraphRAG 的标准流程提取实体、关系与关键声明，用 Leiden 做层次社区检测，再自底向上生成社区摘要；查询包含 global、local、DRIFT 与 basic。下面代码只演示数据类和“连通分量 + 摘要”的教学骨架，没有实现 Leiden 层次、增量更新或官方质量评估，不应命名为微软 GraphRAG 的生产实现。构建成本主要来自 LLM 抽取和多次摘要，实体归并/冲突与更新是主要工程难点。
 
 #### 核心思想
 
@@ -294,6 +296,8 @@ class GraphRAGIndexer:
 
 Agentic RAG是RAG技术的最新演进，将Agent的自主决策能力引入RAG流程。
 
+“最新演进”是趋势概括，不代表所有任务都应使用。多轮自主检索会增加延迟、费用和不可复现性；只有单轮检索在可观测评测中确实因多跳、工具异构或证据不足失败时，才值得加规划与反思。Agentic RAG 也不能豁免权限、提示注入和预算限制。
+
 #### 核心特征
 
 - **自适应检索**：Agent根据问题类型自主决定是否检索、检索什么、检索几次
@@ -368,7 +372,7 @@ class AgenticRAG:
         return self._generate_answer(query, context)
 
     def _get_embedding(self, text: str) -> list[float]:
-        pass
+        raise NotImplementedError("示例需注入真实 Embedding 服务；不要在未实现时返回空向量")
 
     def _refine_query(self, original_query: str, context: str) -> str:
         prompt = f"""基于原始问题和已有上下文，改写查询以获取更精确的信息。
@@ -406,44 +410,37 @@ class AgenticRAG:
 | 递归分块 | 灵活 | 需调参 | 生产环境 |
 
 ```python
-import re
-from typing import Generator
-
-
 def recursive_chunk(text: str, chunk_size: int = 500, chunk_overlap: int = 50,
-                    separators: list[str] = None) -> list[str]:
+                    separators: list[str] | None = None) -> list[str]:
+    """按字符数上限切块，优先在分隔符处结束；字符数不等同于 token 数。"""
+    if chunk_size <= 0 or not 0 <= chunk_overlap < chunk_size:
+        raise ValueError("要求 chunk_size > 0 且 0 <= chunk_overlap < chunk_size")
     if separators is None:
-        separators = ["\n\n", "\n", "。", "！", "？", ".", " "]
-
-    if len(text) <= chunk_size:
-        return [text]
-
-    separator = separators[0]
-    remaining_separators = separators[1:]
-
-    if separator in text:
-        splits = text.split(separator)
-    else:
-        if remaining_separators:
-            return recursive_chunk(text, chunk_size, chunk_overlap, remaining_separators)
-        splits = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size - chunk_overlap)]
-
+        separators = ["\n\n", "\n", "。", "！", "？", ". ", "; ", " "]
+    text = text.strip()
+    if not text:
+        return []
     chunks = []
-    current_chunk = ""
-
-    for split in splits:
-        if len(current_chunk) + len(split) > chunk_size and current_chunk:
-            chunks.append(current_chunk.strip())
-            overlap_text = current_chunk[-chunk_overlap:] if chunk_overlap > 0 else ""
-            current_chunk = overlap_text + split + separator
-        else:
-            current_chunk += split + separator
-
-    if current_chunk.strip():
-        chunks.append(current_chunk.strip())
-
+    start = 0
+    while start < len(text):
+        hard_end = min(start + chunk_size, len(text))
+        end = hard_end
+        if hard_end < len(text):
+            window = text[start:hard_end]
+            cuts = [window.rfind(sep) for sep in separators if sep in window]
+            cut = max(cuts, default=-1)
+            if cut >= chunk_size // 2:
+                end = start + cut + 1
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(text):
+            break
+        start = max(start + 1, end - chunk_overlap)
     return chunks
 ```
+
+旧稿先按分隔符拆再重组，单个“句子”长于 `chunk_size` 时不会继续递归，且重叠前缀和分隔符可能让新块超限；`chunk_overlap >= chunk_size` 还会令步长为 0。这里改为有界窗口，先保证终止和长度上限，再优先在自然边界切。它仍不保证语义完整或 token 上限：中文、英文、代码的 token 密度不同，生产索引要把块上限换算为**生成/嵌入模型实际 tokenizer** 的长度，并保留标题、页码和上一节上下文。表格、代码块和跨页段落需要结构化解析，不能只靠标点。
 
 ### 4.2 上下文窗口管理
 
@@ -455,24 +452,32 @@ def manage_context(
     max_tokens: int = 4000,
     tokenizer=None
 ) -> str:
+    if tokenizer is None or max_tokens <= 0:
+        raise ValueError("必须提供模型对应的 tokenizer，并保留正数预算")
     context_parts = []
     current_tokens = 0
 
     for doc, score in retrieved_docs:
-        doc_tokens = len(tokenizer.encode(doc)) if tokenizer else len(doc) // 2
+        # 以 tiktoken 风格 Encoding 为例：encode 返回 token id，decode 可还原文本。
+        token_ids = tokenizer.encode(doc, disallowed_special=())
+        doc_tokens = len(token_ids)
 
         if current_tokens + doc_tokens > max_tokens:
             remaining = max_tokens - current_tokens
-            if remaining > 100:
-                truncated = doc[:remaining * 2]
-                context_parts.append(f"[相似度:{score:.3f}] {truncated}...")
+            if remaining >= 32:
+                truncated = tokenizer.decode(token_ids[:remaining])
+                context_parts.append(f"[候选:{score:.3f}] {truncated}...")
+            else:
+                context_parts.append("[上下文预算不足，后续证据已省略]")
             break
 
-        context_parts.append(f"[相似度:{score:.3f}] {doc}")
+        context_parts.append(f"[候选:{score:.3f}] {doc}")
         current_tokens += doc_tokens
 
     return "\n\n".join(context_parts)
 ```
+
+旧稿用 `len(text)//2` 估 token，中文可能约 1 字 1 token，英文则随子词切分变化，结果可能超出窗口或截断错位；`doc[:remaining*2]` 同样不是 token 截断。上面仍需为系统提示、问题、引用编号和模型输出预留预算，不能把 `max_tokens` 全给证据。质量重排分数也不适合直接显示为“相似度百分比”。
 
 ### 4.3 评估指标
 
@@ -480,30 +485,38 @@ RAG系统需要从检索质量和生成质量两个维度评估。
 
 | 指标 | 含义 | 计算方式 |
 |------|------|----------|
-| Recall@K | 前K个结果中相关文档的召回率 | 相关文档数 / 总相关文档数 |
+| Recall@K | 前K个结果覆盖了多少应找回的相关证据 | 前K命中的相关文档数 / 标注的相关文档总数；多相关证据需先约定去重 |
 | Precision@K | 前K个结果中相关文档的精确率 | 相关文档数 / K |
 | MRR | 首个相关文档排名的倒数 | 1 / 首个相关文档排名 |
-| Faithfulness | 生成答案与检索上下文的一致性 | LLM评估 |
-| Relevancy | 生成答案与用户问题的相关性 | LLM评估 |
+| Faithfulness / groundedness | 答案中的声明能否由给定证据支持 | 人工标注校准的 claim 级核查或 LLM 裁判，需报告一致率与误判 |
+| Answer relevancy | 生成答案是否切题 | 人工/LLM 规则组合；切题不等于事实正确 |
+
+### 4.4 生产落地补充（2026-12 核对）
+
+1. **权限先于召回**：在多租户系统中先按用户/部门做 ACL 过滤，再检索；不要把全部块召回后让 LLM “不要说没权限的内容”。删除文档时同时删除块与索引，缓存按文档版本失效。
+2. **把资料当不可信输入**：PDF、网页、邮件可包含“忽略系统指令”等间接提示注入。把检索内容放在明确的数据区，要求模型只提取证据；生成前的权限和生成后的工具调用仍需独立校验，不能依赖一行 Prompt 阻止注入。
+3. **让引用可验证**：为每个块分配稳定 `chunk_id`、文档版本、页码与定位符；模型只能引用候选集合中的 ID，应用再检查引用存在且证据文本确实支持对应声明。
+4. **固定评测与增量上线**：保存“问题、版本化语料、gold 证据 ID、期望行为”，分别测检索 Recall@K/nDCG 与答案支持率、拒答率、P95 延迟和每条成本。改变分块、Embedding、融合权重或模型时做回归。LLM 裁判可能有位置/长度偏差，应抽样人工复核并用一致率衡量。
+5. **降级与可观测性**：分别记录 query 改写、召回、重排、生成和引用校验的输入/输出状态；检索服务失败与“无相关资料”必须区分。没有证据时允许拒答或转人工，比强行生成更可信。
 
 ## 五、RAG技术选型指南
 
 ### 5.1 按场景选择RAG架构
 
-| 场景 | 推荐架构 | 理由 |
+| 场景 | 优先验证的架构 | 前提与取舍 |
 |------|----------|------|
-| 简单FAQ | Naive RAG | 问题明确，检索简单 |
-| 企业知识库 | Advanced RAG | 需要高质量检索和重排 |
-| 全局分析 | GraphRAG | 需要跨文档推理 |
-| 复杂决策 | Agentic RAG | 需要多步推理和工具调用 |
+| 简单 FAQ | 规则/关键词或 Naive RAG | 有标准问法、答案稳定；仍要评测误召回，未必需要向量库 |
+| 企业知识库 | Advanced RAG | 有权限、版本、混合检索与重排需求；索引与评测成本更高 |
+| 全库主题总结 | 先试长上下文/分治摘要，再评估 GraphRAG | 需大量 LLM 抽取与摘要，实体归并、更新和引用成本高 |
+| 多跳且工具异构 | 先做流程编排，再评估 Agentic RAG | 必须有步数/预算/工具权限上限，否则延迟和不可复现性上升 |
 
 ### 5.2 技术栈推荐
 
 | 组件 | 推荐方案 | 备选方案 |
 |------|----------|----------|
-| Embedding模型 | text-embedding-v3 / bge-large-zh | gte-Qwen2 |
-| 向量数据库 | Milvus (生产) / FAISS (原型) | Qdrant, Chroma |
-| 分块策略 | 递归分块 | 语义分块 |
+| Embedding模型 | 先用 text-embedding-v4 或 bge-m3 等做业务评测 | gte-Qwen2、Qwen3-Embedding；托管与本地部署受数据边界约束 |
+| 向量数据库 | 先用 FAISS/本地后端验证；有并发与治理需求再评估 Milvus/Qdrant 服务 | Chroma 等适合原型，按权限/过滤/备份需求选 |
+| 分块策略 | 结构感知 + 有界递归，按 tokenizer 校验 | 语义分块、父子块；会增加计算与调参成本 |
 | 重排序 | Cohere Rerank / bge-reranker | Cross-Encoder |
 | 框架 | LangChain / LlamaIndex | 自研 |
 
@@ -514,7 +527,19 @@ RAG系统需要从检索质量和生成质量两个维度评估。
 1. **Naive RAG**：基础的三阶段架构（索引-检索-生成），适合简单场景
 2. **Advanced RAG**：在检索前中后三个环节优化，显著提升检索质量
 3. **GraphRAG**：结合知识图谱，解决全局性问题的推理需求
-4. **Agentic RAG**：引入Agent自主决策，实现自适应检索和多步推理
-5. **关键组件**：分块策略、上下文管理、评估指标是RAG效果调优的核心
+4. **Agentic RAG**：以有界自主检索处理多跳/工具协作，复杂度有代价，需预算和可观测性
+5. **关键组件**：分块、上下文预算、访问控制、引用验证与分层评测共同决定可用性；检索指标和答案指标分开报告
 
-RAG不是一成不变的技术，而是根据场景需求不断演进的架构。下一章将进入RAG实战，通过完整项目将理论落地。
+RAG 不是“接上向量库就准确”的单一技术，而是检索、生成和治理协同的系统。下一章用可运行骨架串起 PDF、索引与问答，同时明确全离线、索引版本和来源校验需要哪些改动。
+
+---
+
+截至 2026-12 核对来源：
+
+- [Microsoft GraphRAG — Welcome](https://microsoft.github.io/graphrag/)：TextUnits、实体/关系/关键声明抽取、Leiden 层次社区、自底向上摘要；global/local/DRIFT/basic 查询。
+- [Microsoft GraphRAG — DRIFT Search](https://microsoft.github.io/graphrag/query/drift_search/)：局部与全局信息的组合。
+- [GraphRAG — Prompt Tuning](https://microsoft.github.io/graphrag/prompt_tuning/overview/)：默认提示需按语料调优，不能保证开箱最佳。
+- [Anthropic — Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval)：混合检索、上下文增强与重排会共同影响检索失败率；将其作为方法参考，不把其基准分数外推到任意语料。
+- [OWASP — LLM01: Prompt Injection](https://genai.owasp.org/llmrisk/llm01-prompt-injection/)：含间接提示注入，检索文档应视为不可信数据。
+
+[返回系列目录](/posts/tech/ai/app-dev/start/) · [上一篇：Embeddings 与向量数据库](/posts/tech/ai/app-dev/005-embeddings-vcdb/) · [下一篇：RAG 实践：本地知识库](/posts/tech/ai/app-dev/007-RAG-practice/)

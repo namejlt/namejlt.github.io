@@ -1,6 +1,7 @@
 ---
 title: "Prompt工程与结构化输出如何保证可靠性"
 date: 2026-05-10T19:00:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 categories: ["阅读/笔记/问题"]
@@ -13,7 +14,7 @@ tags: ["Prompt", "大模型", "golang"]
 
 ## 回答
 
-LLM的本质是概率模型，同样的输入可能产生不同的输出。在生产环境中，不可靠的输出意味着系统不可用。Prompt工程和结构化输出是保证可靠性的两大核心手段。
+LLM 是概率模型，同样的输入也可能产生不同输出；但可靠性不能只靠 Prompt。**截至 2026-12 核对**：工程上要把“语法有效 JSON”“符合 Schema”“业务规则成立”“内容事实正确”拆成不同关卡，分别测量、分别重试/降级。下面讨论的是接口模式与数据校验，不把解析成功当成语义正确。
 
 ### 一、Prompt工程的核心原则
 
@@ -95,10 +96,11 @@ import (
 )
 
 type JSONSchema struct {
-	Type       string                  `json:"type"`
-	Properties map[string]SchemaProperty `json:"properties,omitempty"`
-	Required   []string                `json:"required,omitempty"`
-	Items      *JSONSchema             `json:"items,omitempty"`
+	Type                 string                    `json:"type"`
+	Properties           map[string]SchemaProperty `json:"properties,omitempty"`
+	Required             []string                  `json:"required,omitempty"`
+	Items                *JSONSchema               `json:"items,omitempty"`
+	AdditionalProperties *bool                     `json:"additionalProperties,omitempty"`
 }
 
 type SchemaProperty struct {
@@ -119,9 +121,11 @@ func GenerateSchema(v interface{}) *JSONSchema {
 func generateSchemaFromType(t reflect.Type) *JSONSchema {
 	switch t.Kind() {
 	case reflect.Struct:
+		falseValue := false
 		schema := &JSONSchema{
-			Type:       "object",
-			Properties: make(map[string]SchemaProperty),
+			Type:                 "object",
+			Properties:           make(map[string]SchemaProperty),
+			AdditionalProperties: &falseValue,
 		}
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
@@ -179,6 +183,8 @@ func goTypeToJSONType(t reflect.Type) string {
 }
 ```
 
+这个反射生成器只覆盖教学所需的基本类型；它把所有字段都列为 `required`，没有表达可选字段（常见做法是 `["string","null"]` 或 `anyOf`）、默认值、数值范围、字符串格式、数组长度上限、嵌套 `$defs/$ref` 和递归类型。不同供应商的“严格模式”接受的是 JSON Schema 的一个子集，可能要求对象所有属性都进入 `required`、禁止不支持的组合关键字，遇到不支持的 Schema 会直接拒绝请求（见 [OpenAI Structured Outputs 公告](https://openai.com/index/introducing-structured-outputs-in-the-api/)）。生产中用经过验证的 Schema 库生成，再按目标接口的严格子集测试；不要靠字符串拼接 JSON Schema。
+
 #### 2.2 输出校验与自动重试
 
 ```go
@@ -215,12 +221,6 @@ Important:
 
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
-		if attempt > 0 {
-			errorMsg := fmt.Sprintf("Your previous output was invalid: %v. Please try again, outputting ONLY valid JSON conforming to the schema.", lastErr)
-			messages = append(messages, Message{Role: "assistant", Content: "[invalid JSON]"})
-			messages = append(messages, Message{Role: "user", Content: errorMsg})
-		}
-
 		resp, err := c.llm.Generate(ctx, messages)
 		if err != nil {
 			return fmt.Errorf("LLM call failed: %w", err)
@@ -228,16 +228,31 @@ Important:
 
 		cleaned := cleanJSONResponse(resp)
 
-		if err := json.Unmarshal([]byte(cleaned), result); err != nil {
+		// 每次尝试解码到新的值，避免失败尝试把半截字段留在 result 中。
+		v := reflect.ValueOf(result)
+		if v.Kind() != reflect.Ptr || v.IsNil() {
+			return fmt.Errorf("result must be a non-nil pointer")
+		}
+		candidate := reflect.New(v.Elem().Type())
+		if err := json.Unmarshal([]byte(cleaned), candidate.Interface()); err != nil {
 			lastErr = fmt.Errorf("JSON parse error: %w", err)
+			messages = append(messages,
+				Message{Role: "assistant", Content: resp},
+				Message{Role: "user", Content: fmt.Sprintf("Your previous output was invalid: %v. Output ONLY valid JSON conforming to the schema.", lastErr)},
+			)
 			continue
 		}
 
-		if err := validateResult(result, schema); err != nil {
+		if err := validateResult(candidate.Interface(), schema); err != nil {
 			lastErr = fmt.Errorf("schema validation error: %w", err)
+			messages = append(messages,
+				Message{Role: "assistant", Content: resp},
+				Message{Role: "user", Content: fmt.Sprintf("Your previous output failed validation: %v. Output ONLY corrected JSON conforming to the schema.", lastErr)},
+			)
 			continue
 		}
 
+		v.Elem().Set(candidate.Elem())
 		return nil
 	}
 
@@ -332,6 +347,9 @@ Final answer:`, resp)
 		answers = append(answers, strings.TrimSpace(answer))
 	}
 
+	if len(answers) == 0 {
+		return "", fmt.Errorf("all self-consistency samples failed")
+	}
 	return majorityVote(answers), nil
 }
 
@@ -353,36 +371,38 @@ func majorityVote(answers []string) string {
 }
 ```
 
-### 四、输出可靠性保障体系
+### 四、五层防线与各自能保证什么
 
-```
-层级1: Prompt约束
-  → 明确指定输出格式、Schema、示例
-  → 告知"只输出JSON，不要其他文本"
+| 层级 | 做法 | 能保证/不能保证 |
+|------|------|------------------|
+| Prompt 约束 | 明确角色、任务、字段、单位、缺失值、示例和拒答条件 | 提高遵循概率；不保证每次合法，也不能替代校验 |
+| 接口模式 | JSON Mode、函数参数 Schema；能配置 Structured Outputs/严格模式时启用并核对支持的 Schema 子集 | JSON Mode 通常只约束语法；Schema 约束能提高结构与类型遵循，仍不保证字段内容真实、权限正确 |
+| 解析与 Schema 校验 | 标准 JSON 解析器、无尾随数据、`DisallowUnknownFields`、完整 JSON Schema 验证器 + 业务规则 | 捕获语法/结构错误；自定义枚举、范围、金额精度、跨字段一致性要另写断言 |
+| 重试与修复 | 把实际失败输出与具体错误回给模型，最多有限次；瞬态传输错误独立重试 | 对部分格式错误有效；可能重复相同错误、引入迎合式修改、增加延迟和费用，不能无限重试 |
+| 降级与人审 | 重试耗尽后返回可解释错误/人工队列/只读安全状态；不可逆操作暂停 | 保证失败可控；不要随意填默认值冒充成功，也不能把“模型说完成了”当执行结果 |
 
-层级2: 模型能力
-  → 使用支持Function Calling/JSON Mode的模型
-  → GPT-4o、Claude 3.5、Qwen等原生支持
+**截至 2026-12 核对：** OpenAI 的 [Structured Outputs](https://openai.com/index/introducing-structured-outputs-in-the-api/) 与其 API 文档区分 JSON Mode 与严格 Schema 遵循；[Gemini Structured Output](https://ai.google.dev/gemini-api/docs/structured-output)、Anthropic 的 tool use（`input_schema`）也各有自己的模式、支持子集与限制。不要把某家“strict”要求或字段名套到另一家；调用前查所用模型和 API 版本的文档，并用真实请求做 Schema 编译检查。模型名列表会变化，不把文中的旧型号当现状。
 
-层级3: 后处理校验
-  → JSON解析 + Schema校验
-  → 字段类型、枚举值、必填项检查
+### 五、把“可靠”做成可测指标
 
-层级4: 自动重试
-  → 解析失败时将错误信息反馈给LLM重试
-  → 最多重试3次
+1. **语法/结构**：`json_parse_success_rate`、`schema_valid_rate`、`unknown_field_rate`。解析成功后仍要验证业务规则，例如金额总和、日期范围、枚举组合、引用存在和跨字段条件。
+2. **任务正确性**：字段级精确率/召回率、整条记录完全匹配率、数值容差、拒答/澄清正确率；用人工标注的 held-out 集，不只看结构通过率。数据抽取可报告每字段误差与置信区间。
+3. **运行质量**：首次成功率、平均重试次数、重试后成功率、p95 端到端延迟、每次成功结果成本、校验失败分类。对重试率突然升高和相同错误循环告警。
+4. **鲁棒性**：空输入、超长输入、缺字段、矛盾输入、HTML/Markdown、不同语言、数字/日期边界、恶意指令、要求输出 Schema 外信息。验证无效输入会拒答或走兜底，不凭空编造。
+5. **服务端校验**：来自模型的工具参数在服务器端重新做类型/范围/权限校验；不要 `eval` 或直接拼接 SQL/shell。Schema 只描述形状，不提供授权，也不证明内容符合事实。
 
-层级5: 兜底策略
-  → 重试失败后使用默认值或降级方案
-  → 记录失败case用于后续优化
-```
+**关于 CoT 与 Self-Consistency：** 让模型输出“完整思维过程”并不是正确性的保证，也可能是不可靠的事后解释；生产更常用任务分解、可检查的中间结果、工具验证或模型提供的结构化 reasoning/output 字段。Self-Consistency 是对多条独立采样路径的最终答案做聚合（见 [论文](https://arxiv.org/abs/2203.11171)），适用于答案可离散归一化（数值、选项、短标签）且错误不会完全相关的任务。它要付出 N 倍生成成本，可能把常见错误投票成“多数”，平票/无法归一化时应弃权或交人工；上面的 `majorityVote` 依赖 Go map 遍历，平票结果不稳定，报告中应把平票单列。
 
-### 五、总结
+### 六、总结
 
-LLM输出可靠性是AI应用生产化的关键挑战。**核心策略**：
+1. **Prompt 层**：模板、清晰字段定义、适量示例、缺失/拒答规则，不堆砌无验证的“保证 JSON”措辞。
+2. **接口层**：优先使用能约束 Schema 的原生能力（若有），核对严格模式支持子集；JSON Mode 与 Schema 约束分开理解。
+3. **校验层**：严格解析 + 完整 Schema/业务验证 + 权限与服务端校验；示例的反射生成器和 `validateResult` 只做必填/枚举演示，不是完整验证器。
+4. **容错层**：把实际失败输出和错误反馈给模型，有上限地重试；传输错误单独处理；失败可降级、留证、可回滚。
+5. **评估层**：结构通过率、字段正确率、重试率、延迟与成本同时监控，版本化 Prompt/Schema/模型并维护回归集。
 
-1. **Prompt层面**：结构化模板 + Few-Shot + 明确格式要求
-2. **模型层面**：使用支持JSON Mode的模型
-3. **校验层面**：JSON解析 + Schema校验 + 业务规则校验
-4. **容错层面**：自动重试 + 错误反馈 + 兜底策略
-5. **评估层面**：持续监控输出质量，优化Prompt和Schema
+### 相关阅读
+
+- [LLM Agent 工具调用机制](/posts/reading/note/quesiton/llm-agent-tool-calling/)
+- [AI 应用评估与可观测性](/posts/reading/note/quesiton/ai-observability-evaluation/)
+- [RAG 系统设计](/posts/reading/note/quesiton/rag-system-design/)

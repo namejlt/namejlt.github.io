@@ -1,5 +1,5 @@
 baseURL = 'https://namejlt.github.io/'
-languageCode = 'zh-CN'
+locale = 'zh-CN'
 title = 'LX 知识库'
 theme = "clarity"
 googleAnalytics = "G-E7FWB5KMBF"

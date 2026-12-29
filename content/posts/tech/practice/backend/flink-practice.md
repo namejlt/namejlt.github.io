@@ -1,6 +1,7 @@
 ---
 title: "flink实践"
 date: 2025-10-15T10:30:00+08:00
+lastmod: 2026-12-29T22:47:45+08:00
 draft: false
 toc: true
 featured: false
@@ -9,6 +10,8 @@ tags: ["flink"]
 ---
 
 ## flink实践
+
+> **2026-12 审校修订。** 本文保留原始学习笔记与示意图供对照；其中“Go 示例能返回真实 JobID”“Exactly-once 自动成立”“部署模式绝对优先”等表述不准确。第 2、3 节代码块中的 `mock_job_id_12345`、`job_abc_123`、硬编码 JarID 及旧版 `FlinkKafkaConsumer/FlinkKafkaProducer` 均是早期示意，不应直接部署；可运行边界与正确做法见文末“审校后的提交骨架与落地清单”，版本相关细节以 Flink 2.4 官方文档为准。
 
 本文将从业界最佳实践的角度，详细分析您提出的关于 Apache Flink 的几个核心问题，并提供相应的 Golang 代码示例和流程图。
 
@@ -515,3 +518,181 @@ graph TD
 ```
 
 最后，要根据实际情况来做调整，在实际项目中，选择最适合您团队技术栈、业务需求和运维能力的方案是关键。
+
+## 审校后的提交骨架与落地清单
+
+### 先纠正五个核心结论
+
+| 原表述 | 修正 |
+| --- | --- |
+| RocksDB 状态“存储在 S3/MinIO 上”，作业因此无状态恢复 | RocksDB 工作状态主要在 TaskManager 本地盘；Checkpoint/Savepoint 才写持久文件系统。本地恢复目录、对象存储 Checkpoint、HA 元数据是三件事；无共享盘时要确保失败节点可重建并限额增量/全量上传 |
+| CDC“只靠 Checkpoint 就精确一次” | Flink CDC 的 snapshot/binlog 读取位置与 Flink 状态共同参与 Checkpoint；端到端还取决于下游 Sink 是否事务/幂等、故障恢复和 schema 兼容。无主键表用非主键分片列且该列被更新时可能退化为至少一次，需按 3.5 文档核查 |
+| Kafka 两阶段提交 = 任何下游都恰好一次 | 仅 Kafka 事务 Sink 在启用 checkpoint、事务超时/恢复与下游 `read_committed` 配合时形成相应语义；JDBC、ES 等需要各自幂等键/事务能力，Flink 不能替外部系统消除重复 |
+| Standalone + 对象存储必然最简单、高可用；K8s 天然比 YARN 隔离强 | 单机/Session 集群依赖、JobManager HA 选主和无单点要单独设计；YARN 与 K8s 都可用 cgroup/容器隔离，差异在调度生态、团队经验、部署模式和运维成本，无绝对优先级 |
+| SQL Gateway 直接返回 `jobid`，旧版 DataStream 代码通用 | Gateway 是先建 Session、提交 Statement 得 OperationHandle，再轮询状态/拉结果；JobID 依语句类型和版本取，不能伪造。Kafka Source/Sink 在 Flink 2.x 有版本化模块/新 API，旧构造器样例不可直接当生产代码 |
+
+部署选型按约束决策：已有成熟 YARN 且团队熟悉 → 可继续 YARN；能提供容器镜像、网络/存储/身份与长期运维 → K8s Operator/Native 可减少手工；小型固定集群 → Standalone，但 HA、Checkpoint 目录、升级和容量都要明确。对象存储（S3A/插件）需要正确实现、凭证/分片上传与一致性配置；Checkpoint 延迟要查看对齐时间、异步持续时间、大小和失败次数。Checkpoint 间隔不是越短越好，必须满足“恢复后重放量、输出事务超时、对象存储请求成本”的平衡。
+
+### CDC/Kafka SQL 示例的修订版
+
+原示例使用默认 `op_ts`、以 `CURRENT_TIMESTAMP` 拼审计文本，无法表达准确的变更类型，也不能保证跨更新顺序。3.5 文档给出的 MySQL CDC 元数据包括 `database_name`、`table_name`、`op_ts`、`row_kind`；快照记录 `op_ts` 可能为 0，`row_kind` 有 `+I/-D/-U/+U`。审计表应保存它们，并在下游以稳定业务键、版本/位点或去重键处理重试；不要从一条数据猜“update happened”。简化示例：
+
+```sql
+SET 'execution.checkpointing.interval' = '30s';
+SET 'execution.checkpointing.mode' = 'EXACTLY_ONCE';
+
+CREATE TABLE mysql_users (
+  id BIGINT NOT NULL,
+  name STRING,
+  email STRING,
+  db_name STRING METADATA FROM 'database_name' VIRTUAL,
+  tbl_name STRING METADATA FROM 'table_name' VIRTUAL,
+  event_ts TIMESTAMP_LTZ(3) METADATA FROM 'op_ts' VIRTUAL,
+  row_kind STRING METADATA FROM 'row_kind' VIRTUAL,
+  PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+  'connector' = 'mysql-cdc',
+  'hostname' = '${MYSQL_HOST}',
+  'port' = '3306',
+  'username' = '${CDC_USER}',
+  'password' = '${CDC_PASSWORD}',
+  'database-name' = 'shop',
+  'table-name' = 'users',
+  'server-id' = '5400-5415',
+  'scan.incremental.snapshot.enabled' = 'true'
+);
+
+CREATE TABLE kafka_users (
+  id BIGINT NOT NULL,
+  name STRING,
+  email STRING,
+  PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'users_cdc',
+  'properties.bootstrap.servers' = '${KAFKA_BOOTSTRAP}',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+
+INSERT INTO kafka_users SELECT id, name, email FROM mysql_users;
+```
+
+占位符 `${...}` 需由部署配置/密钥注入或管理平台替换，Flink SQL 文件本身不自动展开 shell 变量；不要把密码提交到仓库。MySQL 前置条件至少包括 binlog 开启且格式为 ROW、保留时长足够、CDC 账号权限（官方示例为 SELECT/SHOW DATABASES/REPLICATION SLAVE/REPLICATION CLIENT）、Reader 的 `server-id` 唯一且范围/并行度匹配；会话超时、慢快照导致 binlog 被清理、DDL 不兼容都可能让启动/恢复失败。快照阶段可并行按 chunk checkpoint，binlog 阶段为单并行度读取以实现全局顺序与增量快照算法，吞吐靠下游并行而不是随意把 binlog 阅读拆多。生产使用 `initial` 时同时关注快照读负载与 binlog 保留；已有数据的一致性备份/校验与启动位点要有 runbook。
+
+Upsert Kafka 的 key 和主键必须一致，删除由 key + null value/tombstone 语义传递（按连接器版本验证）；JSON 不含 schema 演进保护，可考虑 Avro/Protobuf + Schema Registry，确定兼容策略。下游如果消费到 `read_uncommitted` 就会看到事务中未提交数据，不能声称端到端已提交。Kafka 事务超时需覆盖最大 Checkpoint 间隔 + 允许重启时间，否则可能出现数据可见延迟或恢复失败；checkpoint/savepoint 目录和保留策略要监控磁盘。
+
+### Go：SQL Gateway 的真实交互骨架
+
+下面用标准库实现“建 Session → 提交 SQL → 轮询 operation → 读取结果”的骨架；它不会假装生成 JobID。代码按 Flink 2.4 REST 文档字段解析，实际部署前需按 `GET /v1/info`、OpenAPI 或对应版本文档核对 JSON；`Fetch` 返回原始结果供上层解析，因为语句类型不同（查询/INSERT/SHOW）结果形态不同。完整官方端点见 [SQL Gateway REST Endpoint](https://nightlies.apache.org/flink/flink-docs-stable/docs/sql/interfaces/sql-gateway/rest/)。
+
+```go
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type client struct {
+	base string
+	http *http.Client
+}
+
+func (c *client) do(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in); if err != nil { return err }
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.base, "/")+path, body)
+	if err != nil { return err }
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil { return err }
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil { return err }
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("flink %s: %s", resp.Status, string(raw))
+	}
+	if out != nil { return json.Unmarshal(raw, out) }
+	return nil
+}
+
+// submit 不会伪造 JobID；它返回本次 SQL 操作的 session 与 operation 标识。
+func (c *client) submit(ctx context.Context, sql string) (session, operation string, err error) {
+	var open struct { SessionHandle string `json:"sessionHandle"` }
+	if err = c.do(ctx, http.MethodPost, "/v1/sessions",
+		map[string]any{"sessionName": "order-sync", "properties": map[string]string{}}, &open); err != nil {
+		return "", "", err
+	}
+	session = open.SessionHandle
+	if session == "" { return "", "", errors.New("missing sessionHandle") }
+	var submitted struct { OperationHandle string `json:"operationHandle"` }
+	err = c.do(ctx, http.MethodPost, "/v1/sessions/"+session+"/statements",
+		map[string]any{"statement": sql}, &submitted)
+	if err != nil { return session, "", err }
+	operation = submitted.OperationHandle
+	if operation == "" { return session, "", errors.New("missing operationHandle") }
+	return session, operation, nil
+}
+
+func (c *client) wait(ctx context.Context, session, operation string) error {
+	t := time.NewTicker(time.Second); defer t.Stop()
+	for {
+		var st struct { Status string `json:"status"` }
+		if err := c.do(ctx, http.MethodGet, "/v1/sessions/"+session+
+			"/operations/"+operation+"/status", nil, &st); err != nil { return err }
+		switch st.Status {
+		case "FINISHED": return nil
+		case "ERROR", "CANCELED": return fmt.Errorf("operation ended: %s", st.Status)
+		}
+		select {
+		case <-ctx.Done(): return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+func (c *client) fetch(ctx context.Context, session, operation, token string) (json.RawMessage, error) {
+	var raw json.RawMessage
+	err := c.do(ctx, http.MethodGet, "/v1/sessions/"+session+
+		"/operations/"+operation+"/result/"+token, nil, &raw)
+	return raw, err
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute); defer cancel()
+	c := &client{base: "http://127.0.0.1:8083", http: &http.Client{Timeout: 10 * time.Second}}
+	s, op, err := c.submit(ctx, "INSERT INTO kafka_users SELECT id, name, email FROM mysql_users")
+	if err != nil { panic(err) }
+	if err := c.wait(ctx, s, op); err != nil { panic(err) }
+	// 结果页/JobID/结果类型必须由对应 Flink 版本的 OpenAPI 决定；这里只返回原始 JSON。
+	result, err := c.fetch(ctx, s, op, "0")
+	if err != nil { panic(err) }
+	fmt.Println("operation finished; result:", string(result))
+}
+```
+
+这段骨架刻意省略 Gateway 前向代理认证、重定向、超时分类、结果分页 token 和清理 Session（`DELETE /v1/sessions/{handle}`），这些生产中必须补齐。提交 SQL 是管理面高权限操作，不能让业务用户任意传入 SQL；用模板/白名单、网络隔离、最小权限和审计保护。对于 `JAR` 上传运行，先 multipart 上传 JAR 并**解析响应**里的 JarID，再调用 `/jars/{jarID}/run` 并解析真实 JobID，用 `GET /jobs/{jobID}` 观察状态；不要复用仅用于本地示范的硬编码 ID。更推荐把 Flink 作业作为不可变制品交给 Operator/CI 部署，Go 只负责受控触发、查询与审计，减少任意上传可执行文件的攻击面。Java 端使用当前版 Kafka Source/Sink 与 Flink 2.x 的 API，不再复制 1.x 旧构造器；版本升级通过 Savepoint 与连接器兼容矩阵验证。
+
+### 上线验收清单
+
+| 类别 | 必须实测/留证 |
+| --- | --- |
+| 部署与恢复 | JobManager/TaskManager 杀进程、节点下线、网络分区、Checkpoint 失败、从 Savepoint 升级、HA 切换与对象存储临时故障 |
+| CDC | binlog 保留/ROW/权限、初始快照与增量无重复遗漏、DDL、主键/分区键变更、Reader server-id 冲突、长时间快照、库表过滤与无主键警告 |
+| 端到端语义 | 在提交前/后各点注入失败，核对 Kafka/Sink 可见数据、重复与丢失去向；下游读 `read_committed`；业务键去重与对账 |
+| 时间与状态 | 乱序、迟到/丢 watermark、空闲分区、状态 TTL、重启动后旧定时器、超大状态与 RocksDB 本地盘、增量 Checkpoint 上传时间 |
+| 背压与容量 | 源速增至 2 倍、Sink 变慢/不可用、网络抖动、Checkpoint 期间的延迟与缓存增长；prometheus 指标和日志可定位到算子/分区 |
+| 安全与发布 | 密钥不落 SQL 文件/日志；Gateway/REST 仅内网并鉴权；JAR 只来自 CI 制品；savepoint/JAR 版本、回滚路径、保留清理与权限审计 |
+
+以上清单落在真实版本、真实连接器和目标 Sink 上才有意义；仅在本地 WordCount 跑通不能证明 Exactly-once、CDC 一致性或生产可恢复性。
